@@ -167,6 +167,62 @@ class TestDfamAuditGeometry(unittest.TestCase):
         self.assertEqual(len(rep_fl["topology"]["floating_islands"]), 1)
         self.assertTrue(any("floating_islands" in e for e in rep_fl["errors"]))
 
+    def test_load_bambu_production_extension_3mf(self) -> None:
+        import dfam_audit as da
+
+        sub_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+            "<resources>"
+            '<object id="1" type="model"><mesh>'
+            "<vertices>"
+            '<vertex x="-5" y="-5" z="-5"/><vertex x="5" y="-5" z="-5"/>'
+            '<vertex x="5" y="5" z="-5"/><vertex x="-5" y="5" z="-5"/>'
+            '<vertex x="-5" y="-5" z="5"/><vertex x="5" y="-5" z="5"/>'
+            '<vertex x="5" y="5" z="5"/><vertex x="-5" y="5" z="5"/>'
+            "</vertices>"
+            "<triangles>"
+            '<triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="3" v3="2"/>'
+            '<triangle v1="4" v2="5" v3="6"/><triangle v1="4" v2="6" v3="7"/>'
+            '<triangle v1="0" v2="1" v3="5"/><triangle v1="0" v2="5" v3="4"/>'
+            '<triangle v1="2" v2="3" v3="7"/><triangle v1="2" v2="7" v3="6"/>'
+            '<triangle v1="1" v2="2" v3="6"/><triangle v1="1" v2="6" v3="5"/>'
+            '<triangle v1="3" v2="0" v3="4"/><triangle v1="3" v2="4" v3="7"/>'
+            "</triangles></mesh></object></resources></model>"
+        )
+        root_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"'
+            ' xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">'
+            "<resources>"
+            '<object id="2" type="model"><components>'
+            '<component p:path="/3D/Objects/object_1.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>'
+            "</components></object>"
+            "</resources>"
+            '<build><item objectid="2" transform="1 0 0 0 1 0 0 0 1 90 90 5" printable="1"/></build>'
+            "</model>"
+        )
+        ms_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?><config>'
+            '<object id="2"><metadata key="name" value="CubeObj"/>'
+            '<part id="1"><metadata key="name" value="CubePart"/></part>'
+            "</object></config>"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "bambu_prod.3mf"
+            with zipfile.ZipFile(p, "w") as zf:
+                zf.writestr("3D/3dmodel.model", root_xml)
+                zf.writestr("3D/Objects/object_1.model", sub_xml)
+                zf.writestr("Metadata/model_settings.config", ms_xml)
+            meshes = da.load_meshes(p)
+            self.assertEqual(len(meshes), 1)
+            name, mesh = meshes[0]
+            self.assertEqual(name, "CubePart")
+            self.assertAlmostEqual(float(mesh.bounds[0][2]), 0.0, places=4)
+            self.assertAlmostEqual(float(mesh.bounds[1][2]), 10.0, places=4)
+            self.assertAlmostEqual(float(mesh.bounds[0][0]), 85.0, places=4)
+            self.assertAlmostEqual(float(mesh.bounds[1][0]), 95.0, places=4)
+
 
 @unittest.skipUnless(HAS_FEA, "gmsh / scikit-fem not installed in active interpreter")
 class TestFeaAnalyticalBenchmark(unittest.TestCase):

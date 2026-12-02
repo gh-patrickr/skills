@@ -32,11 +32,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import trimesh
+
+_CORE_3MF_NS = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+_PROD_3MF_NS = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
 
 # Verified Bambu Lab usable build volumes (X, Y, Z in mm)
 PRINTER_BEDS: dict[str, tuple[float, float, float]] = {
@@ -61,7 +66,7 @@ def parse_bed(spec: str) -> tuple[float, float, float]:
     raise ValueError(f"Unknown printer bed '{spec}'. Use one of {sorted(PRINTER_BEDS)} or WxDxH.")
 
 
-def export_solidcraft_to_stl(sc_path: Path, stl_out: Path, quality: str = "fine") -> None:
+def export_solidcraft_to_3mf(sc_path: Path, out_3mf: Path, quality: str = "fine") -> None:
     cli = shutil.which("solidcraft-cli")
     if not cli:
         for cand in [
@@ -73,13 +78,119 @@ def export_solidcraft_to_stl(sc_path: Path, stl_out: Path, quality: str = "fine"
                 break
     if not cli:
         raise FileNotFoundError("solidcraft-cli not found on PATH; export STL/3MF manually or install SolidCraft.")
-    cmd = [cli, "run", "--in", str(sc_path), "--out", str(stl_out), "--quality", quality, "--quiet"]
+    cmd = [cli, "run", "--in", str(sc_path), "--out", str(out_3mf), "--quality", quality, "--quiet"]
     proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0 or not stl_out.is_file():
+    if proc.returncode != 0 or not out_3mf.is_file():
         raise RuntimeError(f"solidcraft-cli export failed (rc={proc.returncode}): {proc.stderr.strip()}")
 
 
+def _parse_3mf_transform(raw: str | None) -> np.ndarray:
+    """Parse 3MF 12-float affine matrix (row-vector layout) into a 4x4 homogeneous column-vector matrix."""
+    mat = np.eye(4, dtype=float)
+    if not raw:
+        return mat
+    vals = [float(x) for x in raw.split()]
+    if len(vals) != 12:
+        raise ValueError(f"Expected 12 floats in 3MF transform, got {len(vals)}")
+    # 3MF stores row-vector convention: x' = x*m00 + y*m10 + z*m20 + tx
+    mat[0, :4] = [vals[0], vals[3], vals[6], vals[9]]
+    mat[1, :4] = [vals[1], vals[4], vals[7], vals[10]]
+    mat[2, :4] = [vals[2], vals[5], vals[8], vals[11]]
+    return mat
+
+
+def _load_3mf_meshes(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
+    """Load vanilla or Bambu Studio Production-Extension split `.3mf` archives without optional deps."""
+    ns = {"m": _CORE_3MF_NS, "p": _PROD_3MF_NS}
+    with zipfile.ZipFile(path, "r") as zf:
+        names = set(zf.namelist())
+        if "3D/3dmodel.model" not in names:
+            raise ValueError(f"{path}: missing 3D/3dmodel.model")
+
+        trees: dict[str, ET.Element] = {}
+
+        def get_tree(model_path: str) -> ET.Element:
+            norm = model_path.lstrip("/")
+            if norm not in trees:
+                trees[norm] = ET.fromstring(zf.read(norm))
+            return trees[norm]
+
+        # Read object & per-part names from Bambu Metadata/model_settings.config when present
+        obj_names: dict[str, str] = {}
+        part_names: dict[tuple[str, str], str] = {}
+        if "Metadata/model_settings.config" in names:
+            ms_root = ET.fromstring(zf.read("Metadata/model_settings.config"))
+            for obj_el in ms_root.findall("./object"):
+                oid = obj_el.attrib.get("id", "")
+                for md in obj_el.findall("./metadata"):
+                    if md.attrib.get("key") == "name" and md.attrib.get("value"):
+                        obj_names[oid] = md.attrib["value"]
+                for part_el in obj_el.findall("./part"):
+                    pid = part_el.attrib.get("id", "")
+                    for md in part_el.findall("./metadata"):
+                        if md.attrib.get("key") == "name" and md.attrib.get("value"):
+                            part_names[(oid, pid)] = md.attrib["value"]
+
+        root = get_tree("3D/3dmodel.model")
+        out: list[tuple[str, trimesh.Trimesh]] = []
+
+        def collect(model_path: str, obj_id: str, tf: np.ndarray, parent_oid: str | None = None) -> None:
+            tree = get_tree(model_path)
+            obj_el = tree.find(f"./m:resources/m:object[@id='{obj_id}']", ns)
+            if obj_el is None:
+                raise ValueError(f"{path}: object id={obj_id} not found in {model_path}")
+
+            name = (
+                (part_names.get((parent_oid, obj_id)) if parent_oid else None)
+                or obj_names.get(obj_id)
+                or obj_el.attrib.get("name")
+                or (obj_names.get(parent_oid) if parent_oid else None)
+                or f"Object_{obj_id}"
+            )
+            mesh_el = obj_el.find("./m:mesh", ns)
+            if mesh_el is not None:
+                verts = np.array(
+                    [
+                        (float(v.attrib["x"]), float(v.attrib["y"]), float(v.attrib["z"]))
+                        for v in mesh_el.findall("./m:vertices/m:vertex", ns)
+                    ],
+                    dtype=float,
+                )
+                tris = np.array(
+                    [
+                        (int(t.attrib["v1"]), int(t.attrib["v2"]), int(t.attrib["v3"]))
+                        for t in mesh_el.findall("./m:triangles/m:triangle", ns)
+                    ],
+                    dtype=np.int64,
+                )
+                if len(verts) > 0 and len(tris) > 0:
+                    m = trimesh.Trimesh(vertices=verts, faces=tris, process=False)
+                    m.apply_transform(tf)
+                    out.append((name, m))
+                return
+
+            comps_el = obj_el.find("./m:components", ns)
+            if comps_el is not None:
+                for comp in comps_el.findall("./m:component", ns):
+                    sub_path = comp.attrib.get(f"{{{_PROD_3MF_NS}}}path") or model_path
+                    sub_id = comp.attrib["objectid"]
+                    sub_tf = tf @ _parse_3mf_transform(comp.attrib.get("transform"))
+                    collect(sub_path, sub_id, sub_tf, parent_oid=parent_oid or obj_id)
+
+        for item in root.findall("./m:build/m:item", ns):
+            if item.attrib.get("printable", "1") == "0":
+                continue
+            item_tf = _parse_3mf_transform(item.attrib.get("transform"))
+            collect("3D/3dmodel.model", item.attrib["objectid"], item_tf)
+
+        if not out:
+            raise ValueError(f"3MF '{path}' contains no triangle meshes.")
+        return out
+
+
 def load_meshes(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
+    if path.suffix.lower() == ".3mf":
+        return _load_3mf_meshes(path)
     loaded = trimesh.load(str(path), process=False)
     if isinstance(loaded, trimesh.Trimesh):
         return [(path.stem, loaded)]
@@ -503,8 +614,8 @@ def main() -> int:
     mesh_path = in_path
     if in_path.suffix.lower() == ".sc":
         tmp_ctx = tempfile.TemporaryDirectory(prefix="sc_dfam_")
-        mesh_path = Path(tmp_ctx.name) / f"{in_path.stem}.stl"
-        export_solidcraft_to_stl(in_path, mesh_path)
+        mesh_path = Path(tmp_ctx.name) / f"{in_path.stem}.3mf"
+        export_solidcraft_to_3mf(in_path, mesh_path)
 
     try:
         meshes = load_meshes(mesh_path)
