@@ -43,6 +43,7 @@ Do not vendor skills into projects; symlink only if a project truly must pin one
 | [`webgame-development`](webgame-development/SKILL.md) | Deterministic TypeScript + Vite + Canvas 2D starter, seeded test bridge, Playwright E2E/visual/a11y, headless bots, and FPS budgets. |
 | [`game-requirement`](game-requirement/SKILL.md) | Turn German-language game ideas from kids into testable English specs, kid-readable German mirrors, and open-question lists. |
 | [`solidcraft-model-viewer`](solidcraft-model-viewer/README.md) ([`SKILL.md`](solidcraft-model-viewer/SKILL.md)) | Pack a SolidCraft `.sc`/STEP/GLB/STL model into one offline, CDN-free HTML 3D viewer (orbit/zoom/pan, CAD views, edges, section, parts, mm size) for browsers and inline Antigravity chat. |
+| [`solidcraft-bambu-3dprint`](solidcraft-bambu-3dprint/SKILL.md) | End-to-end FDM 3D-printing pipeline for SolidCraft (MCP + CLI) and Bambu Studio CLI: quantified DfAM Do's & Don'ts checklist (chamfer-over-fillet, overhangs, walls, clearances, Z-anisotropy, warping), automated `trimesh`/`manifold3d` DfAM audit, open-source `Gmsh` + `scikit-fem` 3D bending/load FEA with Z-peel screening, Bambu Studio CLI slicing & G-code audit, and safe printer handoff. |
 
 ### Data pipelines, scraping & presentations
 

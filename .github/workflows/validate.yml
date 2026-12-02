@@ -21,6 +21,8 @@ jobs:
         run: python3 -m unittest scripts/test_check_privacy.py
       - name: Run solidcraft-model-viewer packer tests
         run: python3 -m unittest discover -s solidcraft-model-viewer/scripts -p 'test_*.py'
+      - name: Run solidcraft-bambu-3dprint stdlib tests
+        run: python3 -m unittest discover -s solidcraft-bambu-3dprint/scripts -p 'test_*.py'
 
   solidcraft-viewer-browser:
     runs-on: ubuntu-latest
