@@ -358,8 +358,8 @@ def analyze_single_mesh(
     _, counts = np.unique(edges_sorted, axis=0, return_counts=True)
     non_manifold_edges = int(np.sum(counts != 2))
 
-    # Connected bodies / floating islands
-    components = m.split(only_watertight=False)
+    # Connected bodies / floating islands (repair=False avoids mutating mesh or requiring networkx)
+    components = m.split(only_watertight=False, repair=False)
     floating_islands = []
     for idx, comp in enumerate(components):
         c_min_z = float(comp.bounds[0][2])

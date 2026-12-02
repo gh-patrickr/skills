@@ -223,6 +223,18 @@ class TestDfamAuditGeometry(unittest.TestCase):
             self.assertAlmostEqual(float(mesh.bounds[0][0]), 85.0, places=4)
             self.assertAlmostEqual(float(mesh.bounds[1][0]), 95.0, places=4)
 
+    def test_non_watertight_mesh_reports_error_without_crashing(self) -> None:
+        import trimesh
+        import dfam_audit as da
+
+        box = trimesh.creation.box(extents=[20.0, 20.0, 20.0])
+        box.apply_translation([0.0, 0.0, 10.0])
+        # Remove one face so mesh is open/non-watertight
+        open_mesh = trimesh.Trimesh(vertices=box.vertices, faces=box.faces[:-1], process=False)
+        rep = da.analyze_single_mesh("open_box", open_mesh, (180, 180, 180), 45.0, 1.2, 0.4, 100)
+        self.assertFalse(rep["topology"]["watertight"])
+        self.assertTrue(any("non_manifold" in e for e in rep["errors"]))
+
 
 @unittest.skipUnless(HAS_FEA, "gmsh / scikit-fem not installed in active interpreter")
 class TestFeaAnalyticalBenchmark(unittest.TestCase):
