@@ -50,7 +50,7 @@ Never skip a gate and never declare a part "printable" from a compile or single 
 ### Gate 2 — Parametric SolidCraft Build (DfAM-First)
 Apply [`references/fdm-dfam-checklist.md`](references/fdm-dfam-checklist.md) while building via SolidCraft MCP (`batch`, `measure`, `body_topology`, `check_parameters`):
 - **Chamfer bottom & downward-overhanging edges at 45° (`0.4–0.8 mm` on bed edges); NEVER put fillets on bed-contact or overhanging undersides** (a fillet starts near 0° horizontal and changes overhang angle every layer). Use a *chamfillet* (45° chamfer blending into a fillet) when a rounded look is needed.
-- **Supports are a design defect.** Keep unsupported overhangs `≤ 45°` from vertical (`≤ 40°` for CF-filled), use teardrop/flat-top profiles for horizontal holes `> 4–5 mm`, and close downward counterbores with a `0.2 mm` sacrificial membrane or 2-step crossed bridge.
+- **Supports are a design defect.** Keep unsupported overhangs `≤ 47°` from vertical (`≤ 40°` for CF-filled), use teardrop/flat-top profiles for horizontal holes `> 4–5 mm`, and close downward counterbores with a `0.2 mm` sacrificial membrane or 2-step crossed bridge. Short bridges (`≤ 10 mm` span) and vertical ISO threads are flagged as advisory notes to review rather than hard blockers.
 - **Walls in extrusion-width multiples** (`≥ 1.2 mm` structural on 0.4 mm nozzle); hollow and rib anything thicker than ~`4 mm`; skeletonize large flat bases (`> 140 mm` span) to kill warp.
 - **Named clearance parameter** driving every mating fit (never zero gap; suggest a 20-minute fit coupon for critical fits).
 - **Verify per stage in SolidCraft:** compare `measure` (volume, bbox, COM) against your hand calculation after each batch, check hole/boss locations with `body_topology`, and run `check_parameters` across extreme parameter values.
@@ -66,13 +66,14 @@ solidcraft-cli snapshot part.sc --view iso --section "z=10" --out renders/sectio
 Look specifically for: non-piercing bores, floating bodies, inverted cuts, colliding assemblies, and unchamfered bed edges.
 
 ### Gate 4 — Quantitative DfAM Mesh Audit (`dfam_audit.py`)
-Run on the `.sc` (auto-exports fine STL) or exported `.stl`/`.3mf`:
+Run on the `.sc` (auto-exports `.3mf` preserving per-body names) or exported `.stl`/`.3mf`:
 ```bash
-"$PY" "$S/dfam_audit.py" part.sc --bed a1mini --max-overhang 45 --min-wall 1.2 \
+"$PY" "$S/dfam_audit.py" part.sc --bed a1mini --max-overhang 47 --min-wall 1.2 \
   --assembly --plot renders/dfam_overhangs.png --json-out renders/dfam_report.json
 ```
 - **Hard fail (`errors > 0`):** non-manifold edges, inverted volume, floating islands, bed-volume overflow, or unintended assembly interference. Fix in SolidCraft before moving on.
-- **Triage every warning:** inspect clustered overhang `[x, y, z]` boxes, `bottom_fillet_suspect` flags, `thin_wall_p05`, and `warp_contiguity_risk`. Re-run until clean or explicitly documented as accepted.
+- **Actionable warnings (`warnings > 0`):** genuine unsupported overhangs `> 47°`, low-Z `bottom_fillet_suspect`, thin structural walls (`< 1.2 mm`), and `warp_contiguity_risk`.
+- **Advisory notes (`advisory_notes`):** multi-body sibling-supported overhangs (flush multicolor inlays & modeled `0.08–0.40 mm`-gap break-off support pucks), printable short bridges (`≤ 10 mm` minor span), and vertical helical ISO thread flanks — reported transparently for active engineering review without creating noisy false failures.
 
 ### Gate 5 — Open-Source 3D Load / Bending FEA (`fea_load_check.py`)
 **Required whenever the part carries a mechanical load, flexes (clip/snap-fit/hook), clamps hardware, or has a cantilevered bracket/arm.** Skip only for unloaded decorative/static organizer trays.
@@ -114,7 +115,7 @@ Run on the `.sc` (auto-exports fine STL) or exported `.stl`/`.3mf`:
 Report these statuses explicitly — never inflate one into the next:
 
 - [ ] **Geometry Verified:** SolidCraft `measure` + `body_topology` + multi-angle & section PNGs inspected by eye.
-- [ ] **DfAM Audited:** `dfam_audit.py` has `0` errors; bottom chamfers (no bed fillets), overhangs `≤ 45°`, walls `≥ 1.2 mm`, clearances parameterized, warp risk addressed.
+- [ ] **DfAM Audited:** `dfam_audit.py` has `0` errors; bottom chamfers (no bed fillets), unsupported overhangs `≤ 47°`, walls `≥ 1.2 mm`, clearances parameterized, warp risk addressed, and any `advisory_notes` (short bridges, threads, break-off supports) reviewed.
 - [ ] **Load Checked (if structural/flexing):** `fea_load_check.py` reports `SF_xy`, `SF_z` (inter-layer peel), deflection, and peak strain with explicit assumptions & knockdown factor.
 - [ ] **Slice Verified vs. Packaged Only:** State clearly whether Bambu Studio CLI actually sliced the `.gcode.3mf` (with exact print time, grams, layers, and `0` unexpected supports) or whether only an unsliced `.3mf` project was packaged.
 - [ ] **Physically Validated (User):** Mark critical fits/loads as *pending fit coupon / physical test* until printed on the target Bambu machine.

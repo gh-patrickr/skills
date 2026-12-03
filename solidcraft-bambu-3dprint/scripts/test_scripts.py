@@ -231,9 +231,65 @@ class TestDfamAuditGeometry(unittest.TestCase):
         box.apply_translation([0.0, 0.0, 10.0])
         # Remove one face so mesh is open/non-watertight
         open_mesh = trimesh.Trimesh(vertices=box.vertices, faces=box.faces[:-1], process=False)
-        rep = da.analyze_single_mesh("open_box", open_mesh, (180, 180, 180), 45.0, 1.2, 0.4, 100)
+        rep = da.analyze_single_mesh("open_box", open_mesh, (180, 180, 180), 47.0, 1.2, 0.4, 100)
         self.assertFalse(rep["topology"]["watertight"])
         self.assertTrue(any("non_manifold" in e for e in rep["errors"]))
+
+    def test_smart_breakoff_support_flush_inlay_and_short_bridge(self) -> None:
+        import trimesh
+        import dfam_audit as da
+
+        # 1) Horizontal overhang backed 0.20 mm below by a modeled break-off support puck -> 0 overhang warnings!
+        # L-shaped bridge: base pillar [0..10, 0..20, 0..10] + overhanging roof [0..26, 0..20, 6..10]
+        pillar = trimesh.creation.box(extents=[10.0, 20.0, 10.0])
+        pillar.apply_translation([5.0, 10.0, 5.0])
+        roof = trimesh.creation.box(extents=[26.0, 20.0, 4.0])
+        roof.apply_translation([13.0, 10.0, 8.0])
+        part = trimesh.boolean.union([pillar, roof], engine="manifold")
+
+        # Without sibling support: 16x20 mm overhang -> MUST warn!
+        rep_unsup = da.analyze_single_mesh("overhang_part", part, (180, 180, 180), 47.0, 1.2, 0.4, 200)
+        self.assertTrue(any("overhang_exceeds_47deg" in w for w in rep_unsup["warnings"]))
+
+        # With modeled break-off support puck 0.20 mm underneath (Z = 0..5.80 mm): warning clears + advisory note logged!
+        puck = trimesh.creation.box(extents=[16.0, 20.0, 5.80])
+        puck.apply_translation([18.0, 10.0, 2.90])
+        rep_sup = da.analyze_single_mesh(
+            "overhang_part", part, (180, 180, 180), 47.0, 1.2, 0.4, 200, sibling_meshes=[puck]
+        )
+        self.assertEqual(rep_sup["overhangs"]["steep_area_mm2"], 0.0)
+        self.assertGreater(rep_sup["overhangs"]["sibling_breakoff_area_mm2"], 250.0)
+        self.assertFalse(any("overhang_exceeds" in w for w in rep_sup["warnings"]))
+        self.assertTrue(any("sibling_breakoff_supported" in n for n in rep_sup["advisory_notes"]))
+
+        # 2) Flush multicolor inlay (0.60 mm tall glyph inside a 40x20x3 mm carrier plate)
+        carrier = trimesh.creation.box(extents=[40.0, 20.0, 3.0])
+        carrier.apply_translation([20.0, 10.0, 1.5])
+        pocket = trimesh.creation.box(extents=[4.0, 4.0, 0.60])
+        pocket.apply_translation([20.0, 10.0, 0.30])
+        carrier_cut = trimesh.boolean.difference([carrier, pocket], engine="manifold")
+        rep_glyph = da.analyze_single_mesh(
+            "glyph", pocket, (180, 180, 180), 47.0, 1.2, 0.4, 150, sibling_meshes=[carrier_cut]
+        )
+        self.assertEqual(rep_glyph["role"], "flush_inlay")
+        self.assertEqual(rep_glyph["warnings"], [])
+        rep_carrier = da.analyze_single_mesh(
+            "carrier", carrier_cut, (180, 180, 180), 47.0, 1.2, 0.4, 200, sibling_meshes=[pocket]
+        )
+        self.assertGreater(rep_carrier["overhangs"]["sibling_flush_inlay_area_mm2"], 10.0)
+        self.assertFalse(any("overhang_exceeds" in w for w in rep_carrier["warnings"]))
+
+        # 3) Short 4 mm slot bridge (<= 10 mm span) -> advisory_notes, NOT warning!
+        block = trimesh.creation.box(extents=[30.0, 20.0, 8.0])
+        block.apply_translation([15.0, 10.0, 4.0])
+        slot = trimesh.creation.box(extents=[20.0, 4.0, 2.0])
+        slot.apply_translation([15.0, 10.0, 1.0])
+        slotted = trimesh.boolean.difference([block, slot], engine="manifold")
+        rep_br = da.analyze_single_mesh("slotted", slotted, (180, 180, 180), 47.0, 1.2, 0.4, 200)
+        self.assertEqual(rep_br["overhangs"]["steep_area_mm2"], 0.0)
+        self.assertGreater(rep_br["overhangs"]["short_bridge_area_mm2"], 60.0)
+        self.assertFalse(any("overhang_exceeds" in w for w in rep_br["warnings"]))
+        self.assertTrue(any("short_bridge" in n for n in rep_br["advisory_notes"]))
 
 
 @unittest.skipUnless(HAS_FEA, "gmsh / scikit-fem not installed in active interpreter")

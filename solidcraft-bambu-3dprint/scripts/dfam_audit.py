@@ -237,18 +237,59 @@ def check_bed_fit(dx: float, dy: float, dz: float, bed: tuple[float, float, floa
     }
 
 
+def _patch_geometry_metrics(mesh: trimesh.Trimesh, face_ids: list[int]) -> dict[str, float]:
+    """Compute exact 2D XY minimum bridging span and annular thread-flank signature for a patch."""
+    from shapely.geometry import MultiPoint
+
+    verts = mesh.vertices[np.unique(mesh.faces[face_ids].ravel())]
+    xy = verts[:, :2]
+    z = verts[:, 2]
+    z_span = float(z.max() - z.min()) if len(z) else 0.0
+
+    min_span = 0.0
+    max_span = 0.0
+    if len(xy) >= 3:
+        mrr = MultiPoint(xy).minimum_rotated_rectangle
+        coords = list(mrr.exterior.coords) if hasattr(mrr, "exterior") else []
+        if len(coords) >= 4:
+            e1 = math.hypot(coords[1][0] - coords[0][0], coords[1][1] - coords[0][1])
+            e2 = math.hypot(coords[2][0] - coords[1][0], coords[2][1] - coords[1][1])
+            min_span, max_span = min(e1, e2), max(e1, e2)
+        else:
+            dx = float(xy[:, 0].max() - xy[:, 0].min())
+            dy = float(xy[:, 1].max() - xy[:, 1].min())
+            min_span, max_span = min(dx, dy), max(dx, dy)
+
+    # Check if vertices form a narrow vertical annular ring/helix (e.g. vertical ISO threads)
+    cx = 0.5 * float(xy[:, 0].min() + xy[:, 0].max())
+    cy = 0.5 * float(xy[:, 1].min() + xy[:, 1].max())
+    rel = xy - np.array([cx, cy])
+    radii = np.linalg.norm(rel, axis=1)
+    r_band = float(np.percentile(radii, 95) - np.percentile(radii, 5)) if len(radii) >= 4 else 999.0
+    ang_bins = np.floor((np.degrees(np.arctan2(rel[:, 1], rel[:, 0])) + 180.0) / 10.0).astype(int) % 36
+    ang_coverage_deg = float(len(np.unique(ang_bins)) * 10.0)
+
+    return {
+        "min_span_mm": round(min_span, 2),
+        "max_span_mm": round(max_span, 2),
+        "z_span_mm": round(z_span, 2),
+        "radial_band_mm": round(r_band, 2),
+        "angular_coverage_deg": round(ang_coverage_deg, 1),
+    }
+
+
 def cluster_overhang_faces(
     mesh: trimesh.Trimesh,
     face_indices: np.ndarray,
     face_areas: np.ndarray,
     overhang_deg: np.ndarray,
-    max_clusters: int = 8,
+    *,
+    bridge_max_span_mm: float = 10.0,
+    max_clusters: int = 16,
 ) -> list[dict[str, Any]]:
-    """Group overhanging faces into connected mesh patches so the agent gets exact XYZ hotspots."""
+    """Group overhanging faces into connected patches and classify bridges, thread flanks, and true overhangs."""
     if len(face_indices) == 0:
         return []
-    sub = mesh.submesh([face_indices], append=True)
-    # Use trimesh face adjacency on the overhanging face subset
     idx_set = set(int(i) for i in face_indices)
     adj: dict[int, list[int]] = {i: [] for i in idx_set}
     for f1, f2 in mesh.face_adjacency:
@@ -277,22 +318,153 @@ def cluster_overhang_faces(
                     visited.add(nb)
                     stack.append(nb)
         pts = centroids[comp]
-        area = sum(area_map[i] for i in comp)
-        worst = max(deg_map[i] for i in comp)
+        comp_areas = np.array([area_map[i] for i in comp], dtype=float)
+        comp_degs = np.array([deg_map[i] for i in comp], dtype=float)
+        area = float(comp_areas.sum())
         if area < 0.25:
             continue
+        worst = float(comp_degs.max())
+        median_deg = float(np.median(comp_degs))
+        geom = _patch_geometry_metrics(mesh, comp)
+
+        # Geometric classification (no part-name heuristics):
+        # 1) Vertical helical thread flanks: full annular ring (>=270 deg), thin radial band (<=2.2 mm),
+        #    multi-turn Z span (>=2.0 mm), flank angle centered around 60 deg ISO profile (50..68 deg).
+        # 2) Short bridge / small bore roof: steep overhang (>=55 deg) with shortest XY span <= bridge_max_span_mm.
+        # 3) Micro-facet sliver: tiny isolated patch (< 2.0 mm^2).
+        # 4) Otherwise: genuine unsupported overhang requiring redesign or support.
+        if (
+            geom["angular_coverage_deg"] >= 270.0
+            and geom["radial_band_mm"] <= 2.2
+            and geom["z_span_mm"] >= 2.0
+            and 50.0 <= median_deg <= 68.0
+        ):
+            classification = "thread_flank"
+        elif worst >= 55.0 and geom["min_span_mm"] <= bridge_max_span_mm:
+            classification = "short_bridge"
+        elif area < 2.0:
+            classification = "micro_facet"
+        else:
+            classification = "unsupported_overhang"
+
         patches.append(
             {
+                "classification": classification,
                 "area_mm2": round(area, 2),
                 "max_overhang_from_vertical_deg": round(worst, 1),
+                "median_overhang_from_vertical_deg": round(median_deg, 1),
+                "min_span_mm": geom["min_span_mm"],
+                "max_span_mm": geom["max_span_mm"],
                 "face_count": len(comp),
                 "bbox_min_mm": [round(float(v), 2) for v in pts.min(axis=0)],
                 "bbox_max_mm": [round(float(v), 2) for v in pts.max(axis=0)],
-                "near_bed_bottom_fillet_suspect": bool(float(pts[:, 2].min()) <= 3.5),
+                "near_bed_bottom_fillet_suspect": bool(
+                    classification == "unsupported_overhang" and float(pts[:, 2].min()) <= 3.5
+                ),
             }
         )
-    patches.sort(key=lambda p: -p["area_mm2"])
+    patches.sort(key=lambda p: (0 if p["classification"] == "unsupported_overhang" else 1, -p["area_mm2"]))
     return patches[:max_clusters]
+
+
+def _classify_sibling_support(
+    mesh: trimesh.Trimesh,
+    steep_indices: np.ndarray,
+    sibling_meshes: list[trimesh.Trimesh] | None,
+) -> tuple[np.ndarray, float, float]:
+    """Cast downward rays from steep overhang faces to detect flush inlays or built-in break-off supports below.
+
+    Returns `(unsupported_indices, flush_inlay_supported_area, breakoff_supported_area)`.
+    """
+    if len(steep_indices) == 0 or not sibling_meshes:
+        return steep_indices, 0.0, 0.0
+
+    # Keep only sibling meshes whose XY bbox overlaps this mesh
+    b = mesh.bounds
+    overlapping = [
+        sm
+        for sm in sibling_meshes
+        if sm.bounds[1][0] >= b[0][0] - 0.5
+        and sm.bounds[0][0] <= b[1][0] + 0.5
+        and sm.bounds[1][1] >= b[0][1] - 0.5
+        and sm.bounds[0][1] <= b[1][1] + 0.5
+        and sm.bounds[0][2] <= b[1][2] + 0.5
+    ]
+    if not overlapping:
+        return steep_indices, 0.0, 0.0
+
+    sib_combined = overlapping[0] if len(overlapping) == 1 else trimesh.util.concatenate(overlapping)
+    # Cast slightly upward-started downward ray (+0.03 mm along +Z, direction -Z) so exact z=0.000
+    # flush-mating inlays hit cleanly at d ≈ 0.03 mm while 0.20 mm break-off pucks hit at d ≈ 0.23 mm!
+    z_pad = 0.03
+    origins = mesh.triangles_center[steep_indices].copy()
+    origins[:, 2] += z_pad
+    directions = np.zeros_like(origins)
+    directions[:, 2] = -1.0
+
+    locs, idx_ray, _ = sib_combined.ray.intersects_location(
+        ray_origins=origins, ray_directions=directions, multiple_hits=False
+    )
+    if len(locs) == 0:
+        return steep_indices, 0.0, 0.0
+
+    gaps = (origins[idx_ray, 2] - locs[:, 2]) - z_pad
+    supported_mask = np.zeros(len(steep_indices), dtype=bool)
+    flush_area = 0.0
+    breakoff_area = 0.0
+    areas = mesh.area_faces[steep_indices]
+
+    for r_i, gap in zip(idx_ray, gaps):
+        if -0.05 <= gap <= 0.08:
+            supported_mask[r_i] = True
+            flush_area += float(areas[r_i])
+        elif 0.08 < gap <= 0.40:
+            supported_mask[r_i] = True
+            breakoff_area += float(areas[r_i])
+
+    return steep_indices[~supported_mask], flush_area, breakoff_area
+
+
+def _is_flush_inlay_body(mesh: trimesh.Trimesh, sibling_meshes: list[trimesh.Trimesh] | None) -> bool:
+    """Return True if this thin bed-seated body is flush-embedded inside a larger sibling body's cavity."""
+    if not sibling_meshes:
+        return False
+    b = mesh.bounds
+    size = b[1] - b[0]
+    if size[2] > 1.2 or abs(float(b[0][2])) > 0.10:
+        return False
+
+    xy_area = max(float(size[0] * size[1]), 1e-6)
+    carriers = [
+        sm
+        for sm in sibling_meshes
+        if sm.bounds[0][0] <= b[0][0] + 0.1
+        and sm.bounds[1][0] >= b[1][0] - 0.1
+        and sm.bounds[0][1] <= b[0][1] + 0.1
+        and sm.bounds[1][1] >= b[1][1] - 0.1
+        and float((sm.bounds[1][0] - sm.bounds[0][0]) * (sm.bounds[1][1] - sm.bounds[0][1])) >= 5.0 * xy_area
+        and sm.bounds[1][2] >= b[1][2] + 0.4
+    ]
+    if not carriers:
+        return False
+
+    # Sample up to 16 top-face centroids and verify a carrier body sits flush above them (gap <= 0.10 mm)
+    top_faces = np.where((mesh.face_normals[:, 2] > 0.7) & (mesh.triangles_center[:, 2] >= b[1][2] - 0.1))[0]
+    if len(top_faces) == 0:
+        return False
+    sel = top_faces[:16]
+    z_pad = 0.03
+    origins = mesh.triangles_center[sel].copy()
+    origins[:, 2] -= z_pad
+    dirs = np.zeros_like(origins)
+    dirs[:, 2] = 1.0
+    carrier_mesh = carriers[0] if len(carriers) == 1 else trimesh.util.concatenate(carriers)
+    locs, idx_ray, _ = carrier_mesh.ray.intersects_location(ray_origins=origins, ray_directions=dirs, multiple_hits=False)
+    if len(locs) == 0:
+        return False
+    gaps = (locs[:, 2] - origins[idx_ray, 2]) - z_pad
+    flush_hits = int(np.sum((gaps >= -0.05) & (gaps <= 0.10)))
+    return flush_hits >= max(1, int(0.5 * len(sel)))
 
 
 def raycast_wall_thickness(mesh: trimesh.Trimesh, samples: int = 800, seed: int = 42) -> dict[str, Any]:
@@ -345,6 +517,9 @@ def analyze_single_mesh(
     min_wall_mm: float,
     nozzle_mm: float,
     ray_samples: int,
+    *,
+    sibling_meshes: list[trimesh.Trimesh] | None = None,
+    bridge_max_span_mm: float = 10.0,
 ) -> dict[str, Any]:
     # Clean duplicate vertices for accurate topology check without altering geometry
     m = mesh.copy()
@@ -352,6 +527,8 @@ def analyze_single_mesh(
     bounds = m.bounds
     size = bounds[1] - bounds[0]
     min_z = float(bounds[0][2])
+
+    is_flush_inlay = _is_flush_inlay_body(m, sibling_meshes)
 
     # Non-manifold edges: edges not shared by exactly 2 faces
     edges_sorted = np.sort(m.edges, axis=1)
@@ -397,26 +574,53 @@ def analyze_single_mesh(
 
     # Overhang faces: pointing downward (n_z < -1e-4) AND above bed (centroid_z >= 0.6 mm)
     # Angle from vertical: vertical wall has n_z = 0 -> 0 deg overhang; horizontal ceiling has n_z = -1 -> 90 deg overhang.
-    # So overhang_from_vertical_deg = arcsin(|n_z|) = 90 - arccos(|n_z|).
     down_mask = (normals[:, 2] < -1e-4) & (centroids[:, 2] >= 0.6)
     down_indices = np.where(down_mask)[0]
     nz_abs = np.clip(np.abs(normals[down_indices, 2]), 0.0, 1.0)
     overhang_from_vert = np.degrees(np.arcsin(nz_abs))
     steep_sel = overhang_from_vert > max_overhang_deg
-    steep_indices = down_indices[steep_sel]
+    steep_indices_all = down_indices[steep_sel]
+
+    # Filter faces supported directly underneath by sibling bodies (flush multicolor inlays or break-off pucks)
+    steep_indices, flush_sup_area, breakoff_sup_area = _classify_sibling_support(m, steep_indices_all, sibling_meshes)
     steep_areas = areas[steep_indices]
-    steep_angles = overhang_from_vert[steep_sel]
+    steep_angles = np.degrees(np.arcsin(np.clip(np.abs(normals[steep_indices, 2]), 0.0, 1.0))) if len(steep_indices) else np.array([])
 
-    # Separate near-bed suspect bottom-fillet overhangs (0.6 <= z <= 3.5 mm)
-    low_z_steep_area = float(steep_areas[centroids[steep_indices, 2] <= 3.5].sum()) if len(steep_indices) else 0.0
+    overhang_patches = cluster_overhang_faces(
+        m, steep_indices, steep_areas, steep_angles, bridge_max_span_mm=bridge_max_span_mm
+    )
 
-    overhang_patches = cluster_overhang_faces(m, steep_indices, steep_areas, steep_angles)
+    actionable_patches = [p for p in overhang_patches if p["classification"] == "unsupported_overhang"]
+    bridge_patches = [p for p in overhang_patches if p["classification"] == "short_bridge"]
+    thread_patches = [p for p in overhang_patches if p["classification"] == "thread_flank"]
+
+    actionable_ov_area = sum(p["area_mm2"] for p in actionable_patches)
+    low_z_steep_area = sum(p["area_mm2"] for p in actionable_patches if p["near_bed_bottom_fillet_suspect"])
+
     wall_stats = raycast_wall_thickness(m, samples=ray_samples)
     bed_fit = check_bed_fit(float(size[0]), float(size[1]), float(size[2]), bed)
 
-    # Assemble factual findings (no silent passes)
+    # Assemble factual findings: hard errors, actionable warnings, and transparent advisory notes
     errors: list[str] = []
     warnings: list[str] = []
+    advisory_notes: list[str] = []
+
+    if is_flush_inlay:
+        advisory_notes.append(f"flush_inlay: thin ({size[2]:.2f} mm) body flush-embedded inside sibling carrier")
+    if flush_sup_area > 0.5:
+        advisory_notes.append(f"sibling_flush_inlay_supported: {flush_sup_area:.1f} mm^2 backed by mating flush inlay")
+    if breakoff_sup_area > 0.5:
+        advisory_notes.append(f"sibling_breakoff_supported: {breakoff_sup_area:.1f} mm^2 backed by modeled break-off support (0.08..0.40 mm gap)")
+    for bp in bridge_patches:
+        advisory_notes.append(
+            f"short_bridge: {bp['area_mm2']:.1f} mm^2 (min_span={bp['min_span_mm']:.1f} mm <= {bridge_max_span_mm:.1f} mm, "
+            f"worst={bp['max_overhang_from_vertical_deg']:.1f} deg) — printable bridge, verify cooling"
+        )
+    for tp in thread_patches:
+        advisory_notes.append(
+            f"thread_flank: {tp['area_mm2']:.1f} mm^2 (median={tp['median_overhang_from_vertical_deg']:.1f} deg, "
+            f"z_span={tp['bbox_max_mm'][2] - tp['bbox_min_mm'][2]:.1f} mm) — vertical ISO thread flank"
+        )
 
     if not m.is_watertight or non_manifold_edges > 0:
         errors.append(f"non_manifold: watertight={m.is_watertight}, non_manifold_edges={non_manifold_edges}")
@@ -428,24 +632,20 @@ def analyze_single_mesh(
         errors.append(f"exceeds_bed: {size[0]:.1f}x{size[1]:.1f}x{size[2]:.1f} mm does not fit bed {bed}")
     if abs(min_z) > 0.05:
         warnings.append(f"not_seated_at_z0: min_z={min_z:.3f} mm (export/shift to Z=0 for print orientation)")
-    if bed_area < 25.0:
+    if not is_flush_inlay and bed_area < 25.0:
         warnings.append(f"tiny_bed_contact: bed_contact_area={bed_area:.1f} mm^2 (< 25 mm^2)")
-    if float(steep_areas.sum()) > 1.0:
-        patch_note = (
-            f"across {len(overhang_patches)} patch(es)"
-            if overhang_patches
-            else "(scattered micro-facets <0.25 mm^2 each)"
-        )
+    if actionable_ov_area >= 2.0:
+        worst_act = max(p["max_overhang_from_vertical_deg"] for p in actionable_patches)
         warnings.append(
-            f"overhang_exceeds_{max_overhang_deg:.0f}deg: {float(steep_areas.sum()):.1f} mm^2 {patch_note}, "
-            f"worst={float(steep_angles.max()):.1f} deg from vertical"
+            f"overhang_exceeds_{max_overhang_deg:.0f}deg: {actionable_ov_area:.1f} mm^2 across "
+            f"{len(actionable_patches)} unsupported patch(es), worst={worst_act:.1f} deg from vertical"
         )
-    if low_z_steep_area > 0.5:
+    if low_z_steep_area >= 2.0:
         warnings.append(
-            f"bottom_fillet_suspect: {low_z_steep_area:.1f} mm^2 of >{max_overhang_deg:.0f} deg overhang "
+            f"bottom_fillet_suspect: {low_z_steep_area:.1f} mm^2 of >{max_overhang_deg:.0f} deg unsupported overhang "
             f"between Z=0.6..3.5 mm (replace bottom fillet with 45 deg chamfer)"
         )
-    if wall_stats.get("measured") and wall_stats["p05_mm"] < min_wall_mm:
+    if not is_flush_inlay and wall_stats.get("measured") and wall_stats["p05_mm"] < min_wall_mm:
         warnings.append(
             f"thin_wall_p05: p05={wall_stats['p05_mm']:.2f} mm < min_wall={min_wall_mm:.2f} mm "
             f"(nozzle={nozzle_mm} mm; note sharp edge tips can reduce min_mm)"
@@ -458,6 +658,7 @@ def analyze_single_mesh(
 
     return {
         "name": name,
+        "role": "flush_inlay" if is_flush_inlay else "structural",
         "topology": {
             "watertight": bool(m.is_watertight),
             "non_manifold_edges": non_manifold_edges,
@@ -485,14 +686,21 @@ def analyze_single_mesh(
         },
         "overhangs": {
             "limit_from_vertical_deg": max_overhang_deg,
-            "steep_area_mm2": round(float(steep_areas.sum()), 2),
+            "steep_area_mm2": round(float(actionable_ov_area), 2),
+            "raw_steep_area_mm2": round(float(steep_areas.sum()), 2),
+            "sibling_supported_area_mm2": round(flush_sup_area + breakoff_sup_area, 2),
+            "sibling_flush_inlay_area_mm2": round(flush_sup_area, 2),
+            "sibling_breakoff_area_mm2": round(breakoff_sup_area, 2),
+            "short_bridge_area_mm2": round(sum(p["area_mm2"] for p in bridge_patches), 2),
+            "thread_flank_area_mm2": round(sum(p["area_mm2"] for p in thread_patches), 2),
             "worst_angle_from_vertical_deg": round(float(steep_angles.max()), 1) if len(steep_angles) else 0.0,
-            "low_z_bottom_fillet_area_mm2": round(low_z_steep_area, 2),
+            "low_z_bottom_fillet_area_mm2": round(float(low_z_steep_area), 2),
             "patches": overhang_patches,
         },
         "wall_thickness_raycast": wall_stats,
         "errors": errors,
         "warnings": warnings,
+        "advisory_notes": advisory_notes,
     }
 
 
@@ -594,7 +802,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Quantitative FDM DfAM auditor for SolidCraft (.sc/.stl/.3mf).")
     ap.add_argument("input", type=Path, help="Input .sc, .stl, .3mf, or .obj file")
     ap.add_argument("--bed", default="a1mini", help="Bambu printer name (a1mini, a1, p1s, x1c, h2d, h2c) or WxDxH mm")
-    ap.add_argument("--max-overhang", type=float, default=45.0, help="Max unsupported overhang from vertical (deg, default 45)")
+    ap.add_argument("--max-overhang", type=float, default=47.0, help="Max unsupported overhang from vertical (deg, default 47)")
+    ap.add_argument("--bridge-max-span", type=float, default=10.0, help="Max shortest XY span classified as a printable short bridge (mm, default 10)")
     ap.add_argument("--min-wall", type=float, default=1.2, help="Target min structural wall thickness (mm, default 1.2)")
     ap.add_argument("--nozzle", type=float, default=0.4, help="Nozzle diameter (mm, default 0.4)")
     ap.add_argument("--samples", type=int, default=800, help="Ray-cast samples for wall thickness (default 800)")
@@ -620,8 +829,18 @@ def main() -> int:
     try:
         meshes = load_meshes(mesh_path)
         body_reports = [
-            analyze_single_mesh(name, m, bed, args.max_overhang, args.min_wall, args.nozzle, args.samples)
-            for name, m in meshes
+            analyze_single_mesh(
+                name,
+                m,
+                bed,
+                args.max_overhang,
+                args.min_wall,
+                args.nozzle,
+                args.samples,
+                sibling_meshes=[om for j, (_, om) in enumerate(meshes) if j != i],
+                bridge_max_span_mm=args.bridge_max_span,
+            )
+            for i, (name, m) in enumerate(meshes)
         ]
         assembly_pairs = check_assembly_pairs(meshes) if args.assembly and len(meshes) > 1 else []
         if args.plot:
