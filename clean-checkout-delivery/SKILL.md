@@ -1,6 +1,6 @@
 ---
 name: clean-checkout-delivery
-description: ALWAYS use at the start and end of every coding task in any workspace — discover which directories are real projects, make sure each one is tracked by git (create the repository at the project root when missing, without nesting repos at a multi-project workspace root), commit pre-existing work as a labelled baseline before editing, work on a scoped feature branch (feat/*, fix/*, docs/*, chore/*), keep your changes separate from another session's, fix any privacy/secret findings before committing, and finish with green local + GitHub Actions CI checks, well-scoped commits, and pushing to the remote. Use even when the workspace has no git yet.
+description: ALWAYS use at the start and end of every coding task in any workspace — discover which directories are real projects, make sure each one is tracked by git (create the repository at the project root when missing, without nesting repos at a multi-project workspace root), commit pre-existing work as a labelled baseline before editing, work on a scoped feature branch (feat/*, fix/*, docs/*, chore/*), keep your changes separate from another session's, fix any privacy/secret findings before committing, and finish with green local + GitHub Actions CI checks, well-scoped commits, and ALWAYS pushing to the remote after testing. Use even when the workspace has no git yet.
 ---
 
 # Clean checkout and delivery (always-on)
@@ -235,10 +235,9 @@ Verification:
 - <tests, lint, OKF, runtime probe>
 ```
 
-### Push to the remote repository
+### Push to the remote repository (ALWAYS after testing)
 
-After committing on green gates, push your commit(s) to the configured remote for every
-repository you touched:
+**Always push to the configured remote after green tests and commits — without waiting to be asked.** Once tests, lint, build, and project gates pass and your commit(s) are created, push every touched repository immediately before reporting completion:
 
 ```bash
 git remote -v
@@ -246,8 +245,7 @@ git push                     # or: git push -u origin <branch>
 git status -sb               # verify branch is synced with origin/<branch> (no [ahead N])
 ```
 
-- Always push when a remote is configured unless the user explicitly asked to keep the
-  commit local.
+- **Mandatory default:** Always push after testing whenever a remote is configured, whether on a feature branch (`feat/*`, `fix/*`) or `main`, and whether running solo, via `/goal`, or as a `/swarm` coordinator. This standing user rule supersedes any generic tool guidance that says "push only when the user asks." Only skip pushing if the user explicitly instructs you to keep commits local.
 - **Fetch on every turn & integrate `origin/main` instead of stranding work on a side branch:**
   Run `git fetch origin` at the start of every turn and before pushing so local `main` never
   drifts silently across multi-turn sessions. When `git push origin main` is rejected with
