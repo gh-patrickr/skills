@@ -122,12 +122,36 @@ also request the affected surface (the changed page, the new endpoint, the job's
 state) and confirm it does what the task asked. For job/CLI changes, verify the job reports
 a terminal state and leaves nothing running.
 
+### 7.1 Visual screenshot evidence for UI changes (MANDATORY)
+
+Whenever a task changes visible UI (HTML/CSS/templates, frontend components, responsive or
+mobile layouts, charts, maps, native/simulator screens, or visual states):
+
+1. **Capture a real screenshot during verification:** Take at least one rendered PNG from a
+   UI/browser/simulator test or live headless-browser check clearly showing the changed
+   element or state. When responsive or mobile layouts are affected, capture **both**
+   desktop and mobile viewports (e.g., `1280px` desktop and `390px` phone).
+   - For mobile viewports in headless Chrome/Chromium, enable real mobile emulation
+     (Playwright mobile viewport or CDP `Emulation.setDeviceMetricsOverride` with
+     `mobile: true`) rather than bare `--window-size`: desktop Chrome enforces a ~500px
+     minimum layout width and will otherwise clip the viewport instead of triggering mobile
+     CSS media queries.
+2. **Inspect every screenshot before reporting:** Open each captured PNG with your image
+   reader (`read_file`) to confirm there is no text clipping, overlap, horizontal overflow,
+   broken contrast, or shifted sticky header before claiming success.
+3. **Embed the screenshot directly in your chat answer:** Save the PNG(s) in the
+   conversation's artifact directory (never commit temporary evidence PNGs into the git
+   repository) and embed them inline in your final response using Markdown image syntax
+   (`![Short caption](/absolute/path/to/screenshot.png)`) so the user can check visual
+   progress directly in chat without opening the app or digging through test logs.
+
 ## 8. Report the evidence
 
 In the final answer, state: base URL, probe verdict (exit code), the identity/schema/count
 values it returned, whether you restarted and why, and the startup log line or job handle
-that proves it. On failure, report the exact problem and what you tried — **never claim the
-app works**.
+that proves it. For any UI change, **embed the verification screenshot(s)** inline in the
+answer (step 7.1). On failure, report the exact problem and what you tried — **never claim
+the app works**.
 
 ## Rules
 
@@ -139,6 +163,8 @@ app works**.
   route-only edits.
 - **A restart is only done when the re-probe is green**, not when the start command printed
   a URL.
+- **Show, don't just tell, on UI changes:** a prose description or passing HTML assertion
+  does not replace embedding a real rendered screenshot in the chat reply.
 - **Never kill a foreign process** on the port; report it and pick another port.
 - **Runtime state is sacred.** The probe must be read-only. If it reports unhealthy
   protected data, stop looping restarts, follow the project's documented recovery, and
