@@ -284,6 +284,9 @@ State:
 - your commit SHA(s), subject(s), and remote push status (`origin/<branch>` or reason it
   remained local);
 - test/lint/OKF/health evidence (URL, schema, counts, restarts);
+- for any UI change, at least one inspected verification screenshot embedded inline in the
+  chat reply (see `runtime-health-verification` §7.1) — saved in the conversation artifact
+  directory, never committed as untracked junk in the repository;
 - any remaining uncommitted work and who owns it.
 
 ## Anti-patterns
