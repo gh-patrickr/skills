@@ -170,6 +170,13 @@ Rules:
 - If the change touches stored/derived data, record the before/after numbers and the job
   that applied them in the commit body (and in `log.md` where the project keeps one).
 - If the change spans repos, make one coherent commit per repo with a matching subject.
+- **Semantic Versioning & per-branch build number (all webapps):** Never ship a code change
+  without bumping SemVer (`MAJOR.MINOR.PATCH`: patch = small fix/tweak, minor = new feature,
+  major = rewrite/foundational change or accumulated feature milestone). Keep one
+  `MAJOR.MINOR.PATCH` per git branch (set once at branch start; do not change it mid-branch)
+  and expose a human-readable monotonically incrementing integer build number
+  (`git rev-list --count HEAD`, e.g. `b26` — never a hex SHA) plus build timestamp
+  unobtrusively in every webapp header (`v<MAJOR.MINOR.PATCH> · b<N> · <time>`).
 
 ## 4. Finish: all green, then commit and push
 
