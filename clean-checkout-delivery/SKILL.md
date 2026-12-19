@@ -279,6 +279,15 @@ Skills are advisory instructions; pair them with deterministic OS-level hooks (`
 2. **Git Native Hooks (`.githooks/pre-commit` & `.githooks/pre-push` via `git config core.hooksPath .githooks`):**
    - Run determinism/privacy/typecheck/unit gates in `pre-commit` and runtime-health + `--if-configured` deployers in `pre-push`.
 
+### Local-only cross-arch Docker build, registry push & SSH canary rollout
+
+When a project deploys containerized services to a LAN Docker host or NAS VM (for example, an `x86_64` / `linux/amd64` target built from an ARM laptop):
+
+- **Local builds only — never run on remote cloud agents or CI:** Guard both the deploy script and any Stop hook so CI and remote agent sandboxes (`CI=true`, `GITHUB_ACTIONS=true`, `REMOTE_AGENT=1`, `ANTIGRAVITY_REMOTE=1`, `CODESPACES=true`, `KUBERNETES_SERVICE_HOST`, or cloud sandbox users) skip cleanly with exit `0`.
+- **Cross-build for target architecture & push immutable tag first:** Use `docker buildx build --platform linux/amd64 -t <local-registry>/<repo>:<short-sha> --push .` against `https://<local-registry>/v2/` so `:latest` is never overwritten before verification.
+- **SSH private-key isolated canary on the VM:** Connect strictly via SSH private key (`-i <key> -o BatchMode=yes -o IdentitiesOnly=yes` — never password auth), `docker pull` the `:<short-sha>` image, and start a **duplicate canary container** (`<service>-canary`) on an **alternate loopback port** with **separate temporary directories** (`mktemp -d /tmp/<service>-canary.XXXXXX`) so live volumes/databases are never touched.
+- **Health check, guaranteed teardown, then live rollout:** Verify the canary's health endpoint (e.g. `/api/health`, `HEAD /`, `GET /`). Always stop and remove the duplicate container and delete its temporary directory via a remote `EXIT` trap (on both pass and fail). Only after the canary passes, promote the verified digest to `:latest` (`docker buildx imagetools create`), pull on the VM, restart the real Compose service (`docker compose pull && docker compose up -d --force-recreate`), and verify live service health.
+
 ## 5. Final report
 
 State:
