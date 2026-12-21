@@ -79,6 +79,7 @@ All services below are official, free, public Polish geospatial endpoints operat
   - `SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=Raster&STYLES=&SRS=EPSG:2178` (or `EPSG:2180`)
   - `BBOX=<minE>,<minN>,<maxE>,<maxN>&WIDTH=600&HEIGHT=600&FORMAT=image/jpeg`
 - High-resolution orthophotos in Warsaw and major cities reach ~5–10 cm/pixel — sharp enough to count individual skylights, solar panels, dormers, roof ridges, garden hedges, and parked cars.
+- **Blank white tile gotcha:** `HighResolution` returns a valid `image/jpeg` that is solid white (~10–40 KB depending on `WIDTH×HEIGHT`) for sectors without high-res coverage (observed in Ursynów and southern Wilanów). Always verify payload size (`>= max(18 KB, 0.05 * W * H)`) and fall back to `StandardResolution` when a blank tile is returned.
 
 ---
 
@@ -94,6 +95,7 @@ All services below are official, free, public Polish geospatial endpoints operat
 
 - **Endpoint:** `https://mapy.geoportal.gov.pl/wss/service/rcn`
 - **Protocol:** OGC WFS 1.1.0 (`EPSG:2180`, XML `FILTER` with `msGeometry`)
+- **Axis-order gotcha:** `<Box srsName="EPSG:2180"><coordinates>minN,minE maxN,maxE</coordinates></Box>` expects **Northing first, Easting second** (`n2180,e2180`). Passing `(e2180, n2180)` silently queries transposed coordinates in another voivodeship and returns unrelated sales!
 - **Feature types:**
   - `ms:lokale` — flat/apartment sales
   - `ms:budynki` — building/house sales

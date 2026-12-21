@@ -344,6 +344,165 @@ def http_get_bytes(url: str, timeout: int = 30) -> tuple[bytes, str]:
         return resp.read(), resp.headers.get("Content-Type", "")
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def http_post_form(
+    url: str,
+    fields: dict[str, str],
+    timeout: int = 30,
+) -> tuple[int, str, str]:
+    """POST application/x-www-form-urlencoded data without following redirects.
+
+    DreamHome listing action endpoints respond with HTTP 303 See Other and a
+    flash message query parameter in the Location header.
+    """
+    encoded = urllib.parse.urlencode(fields).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=encoded,
+        method="POST",
+        headers={
+            "User-Agent": USER_AGENT,
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status, resp.headers.get("Location", ""), resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as err:
+        if 300 <= err.code < 400:
+            return err.code, err.headers.get("Location", ""), ""
+        raise
+
+
+def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance in meters between two WGS84 coordinates."""
+    r = 6_371_000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    return 2.0 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+def extract_dreamhome_exact_pin(html_text: str) -> dict[str, Any]:
+    """Extract existing human exact pin coordinates and map link from a DreamHome listing page."""
+    lat_m = re.search(r"const\s+exactLat\s*=\s*(-?\d+(?:\.\d+)?)\s*;", html_text)
+    lon_m = re.search(r"const\s+exactLon\s*=\s*(-?\d+(?:\.\d+)?)\s*;", html_text)
+    old_lat = float(lat_m.group(1)) if lat_m else None
+    old_lon = float(lon_m.group(1)) if lon_m else None
+
+    old_link: str | None = None
+    # The exact-location editor textarea holds the saved Google/Apple/Waze/OSM link.
+    loc_form = re.search(
+        r'action="[^"]*/location"[\s\S]{0,4000}?</form>', html_text, re.IGNORECASE
+    )
+    if loc_form:
+        ta_m = re.search(
+            r'<textarea[^>]*name="location"[^>]*>([\s\S]*?)</textarea>',
+            loc_form.group(0),
+            re.IGNORECASE,
+        )
+        if ta_m:
+            candidate = html.unescape(ta_m.group(1)).strip()
+            if candidate:
+                old_link = candidate
+    if not old_link and old_lat is not None and old_lon is not None:
+        old_link = f"https://www.google.com/maps/search/?api=1&query={old_lat:.6f},{old_lon:.6f}"
+
+    return {"lat": old_lat, "lon": old_lon, "link": old_link}
+
+
+def build_dreamhome_update_payloads(
+    *,
+    lat: float,
+    lon: float,
+    address: str,
+    parcel_id: str,
+    conversation_id: str,
+    confidence: str,
+    building_id: str | None = None,
+    summary: str | None = None,
+    existing_pin: dict[str, Any] | None = None,
+    preserve_threshold_m: float = 50.0,
+) -> dict[str, Any]:
+    """Build DreamHome /location and /comment POST payloads with safety rules."""
+    conf_norm = confidence.strip().lower().replace("_", "-").replace(" ", "-")
+    if conf_norm not in {"high", "very-high"}:
+        raise ValueError(
+            f"Refusing to update DreamHome exact pin with confidence={confidence!r}; "
+            "only 'high' or 'very-high' confidence updates are permitted."
+        )
+
+    gmaps_url = f"https://www.google.com/maps/search/?api=1&query={lat:.6f},{lon:.6f}"
+    geoportal_url = f"https://mapy.geoportal.gov.pl/imap/Imgp_2.html?identifyParcel={parcel_id}"
+    conv_link = (
+        conversation_id
+        if conversation_id.startswith("conversation://")
+        else f"conversation://{conversation_id}"
+    )
+
+    note_parts = [f"Antigravity ({conf_norm})", f"parcel {parcel_id}"]
+    if building_id:
+        note_parts.append(f"building {building_id}")
+    note_parts.append(conv_link)
+    if summary:
+        note_parts.append(summary.strip())
+    note_text = " | ".join(note_parts)
+
+    # IMPORTANT: Omit `location` so DreamHome's resolve_human_location takes the
+    # explicit `lat` + `lon` branch (source=coords, precision=10m) and persists
+    # `address`, `google_maps_url`, and `note` together without geocoding drift.
+    location_fields = {
+        "lat": f"{lat:.6f}",
+        "lon": f"{lon:.6f}",
+        "address": address.strip(),
+        "google_maps_url": gmaps_url,
+        "note": note_text,
+        "use_exact": "1",
+    }
+
+    preserved_old_pin = False
+    old_dist_m: float | None = None
+    comment_lines = [
+        f"Antigravity exact location verified ({conf_norm} confidence): {address.strip()}",
+        f"Parcel: {parcel_id}" + (f" | Building: {building_id}" if building_id else ""),
+        f"Geoportal: {geoportal_url}",
+        f"Google Maps: {gmaps_url}",
+        f"Trace: {conv_link}",
+    ]
+    if summary:
+        comment_lines.append(f"Evidence: {summary.strip()}")
+
+    if existing_pin and existing_pin.get("lat") is not None and existing_pin.get("lon") is not None:
+        old_dist_m = haversine_m(
+            float(existing_pin["lat"]), float(existing_pin["lon"]), lat, lon
+        )
+        if old_dist_m >= preserve_threshold_m:
+            old_link = existing_pin.get("link") or (
+                f"https://www.google.com/maps/search/?api=1&query="
+                f"{float(existing_pin['lat']):.6f},{float(existing_pin['lon']):.6f}"
+            )
+            comment_lines.append(f"from Antigravity, comment: old exact link {old_link}")
+            preserved_old_pin = True
+
+    comment_fields = {
+        "author": "Antigravity",
+        "body": "\n".join(comment_lines),
+    }
+
+    return {
+        "location_fields": location_fields,
+        "comment_fields": comment_fields,
+        "preserved_old_pin": preserved_old_pin,
+        "old_dist_m": round(old_dist_m, 1) if old_dist_m is not None else None,
+    }
+
+
 def warsaw_wfs_query(
     type_name: str,
     cql_filter: str,
@@ -634,8 +793,10 @@ def build_ortho_overlay_svg(
         return px, py
 
     parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{size_px}" height="{size_px}">',
-        f'<image href="data:image/jpeg;base64,{b64}" x="0" y="0" width="{size_px}" height="{size_px}"/>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+        f'width="{size_px}" height="{size_px}" viewBox="0 0 {size_px} {size_px}">',
+        f'<image href="data:image/jpeg;base64,{b64}" xlink:href="data:image/jpeg;base64,{b64}" '
+        f'x="0" y="0" width="{size_px}" height="{size_px}"/>',
     ]
     for pf in nearby_parcels:
         is_target = pf.get("properties", {}).get("ID_DZIALKI") == target_pid
@@ -965,13 +1126,18 @@ def _write_search_outputs(matches: list[dict[str, Any]], out_dir: Path) -> int:
 
 
 def query_rcn_around(e2180: float, n2180: float, half_m: float = 40.0) -> dict[str, int]:
-    """Query GUGiK RCN WFS for ms:dzialki and ms:budynki near an EPSG:2180 point."""
+    """Query GUGiK RCN WFS for ms:dzialki and ms:budynki near an EPSG:2180 point.
+
+    NOTE: GUGiK RCN WFS 1.1.0 `<Box srsName="EPSG:2180">` uses (Northing, Easting)
+    axis order — passing (Easting, Northing) queries transposed coordinates in another
+    voivodeship and produces false hits.
+    """
     counts: dict[str, int] = {}
     filt = (
         "<Filter><BBOX><PropertyName>msGeometry</PropertyName>"
         '<Box srsName="EPSG:2180">'
-        f"<coordinates>{e2180-half_m:.1f},{n2180-half_m:.1f} "
-        f"{e2180+half_m:.1f},{n2180+half_m:.1f}</coordinates>"
+        f"<coordinates>{n2180-half_m:.1f},{e2180-half_m:.1f} "
+        f"{n2180+half_m:.1f},{e2180+half_m:.1f}</coordinates>"
         "</Box></BBOX></Filter>"
     )
     for tn in ("ms:dzialki", "ms:budynki"):
@@ -993,10 +1159,20 @@ def query_rcn_around(e2180: float, n2180: float, half_m: float = 40.0) -> dict[s
     return counts
 
 
+def _is_likely_blank_ortho_jpeg(data: bytes, size_px: int) -> bool:
+    """Detect solid-white blank tiles that GUGiK HighResolution WMS returns for uncovered sectors.
+
+    Real aerial orthophotos have high spatial entropy (~0.25-0.45 bytes/px), whereas
+    solid-white JPEGs compress to ~0.025-0.035 bytes/px (e.g. ~28 KB at 1000x1000).
+    """
+    min_real_bytes = max(18_000, int(0.05 * size_px * size_px))
+    return len(data) < min_real_bytes
+
+
 def fetch_orthophoto(
     srs: str, cx: float, cy: float, half_span: float, size_px: int
 ) -> bytes:
-    """Download a GUGiK orthophoto JPEG (HighResolution with StandardResolution fallback)."""
+    """Download a GUGiK orthophoto JPEG (HighResolution with blank-tile fallback to StandardResolution)."""
     params = {
         "SERVICE": "WMS",
         "VERSION": "1.1.1",
@@ -1009,11 +1185,18 @@ def fetch_orthophoto(
         "HEIGHT": str(size_px),
         "FORMAT": "image/jpeg",
     }
+    best: bytes | None = None
     for base in (GUGIK_ORTO_HIRES_WMS, GUGIK_ORTO_STD_WMS):
         url = base + "?" + urllib.parse.urlencode(params)
         data, ctype = http_get_bytes(url, timeout=25)
-        if "image" in ctype.lower():
+        if "image" not in ctype.lower():
+            continue
+        if not _is_likely_blank_ortho_jpeg(data, size_px):
             return data
+        if best is None or len(data) > len(best):
+            best = data
+    if best is not None:
+        return best
     raise RuntimeError(f"GUGiK WMS returned non-image response for {srs} ({cx},{cy})")
 
 
@@ -1134,6 +1317,63 @@ def cmd_ortho(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_update_dreamhome(args: argparse.Namespace) -> int:
+    parsed = urllib.parse.urlparse(args.listing_url)
+    base_url = f"{parsed.scheme}://{parsed.netloc}"
+    listing_path = parsed.path.rstrip("/")
+    if not re.match(r"^/listing/[^/]+/[^/]+$", listing_path):
+        raise SystemExit(
+            f"Expected DreamHome listing URL ending in /listing/<portal>/<id>, got: {args.listing_url}"
+        )
+    clean_url = base_url + listing_path
+
+    raw_html, _ = http_get_bytes(clean_url, timeout=20)
+    existing_pin = extract_dreamhome_exact_pin(raw_html.decode("utf-8", errors="replace"))
+
+    payloads = build_dreamhome_update_payloads(
+        lat=args.lat,
+        lon=args.lon,
+        address=args.address,
+        parcel_id=args.parcel_id,
+        conversation_id=args.conversation_id,
+        confidence=args.confidence,
+        building_id=args.building_id,
+        summary=args.summary,
+        existing_pin=existing_pin,
+        preserve_threshold_m=args.preserve_threshold_m,
+    )
+
+    print(f"Listing:        {clean_url}")
+    print(f"Existing pin:   {existing_pin}")
+    if payloads["old_dist_m"] is not None:
+        print(
+            f"Pin delta:      {payloads['old_dist_m']} m "
+            f"(preserve old link: {payloads['preserved_old_pin']})"
+        )
+    print(f"Location POST:  {clean_url}/location")
+    print(f"  fields:       {json.dumps(payloads['location_fields'], ensure_ascii=False)}")
+    if not args.no_comment:
+        print(f"Comment POST:   {clean_url}/comment")
+        print(f"  author:       {payloads['comment_fields']['author']}")
+        print(f"  body:\n    " + payloads["comment_fields"]["body"].replace("\n", "\n    "))
+
+    if args.dry_run:
+        print("Dry-run: no changes sent.")
+        return 0
+
+    status_loc, loc_hdr, _ = http_post_form(f"{clean_url}/location", payloads["location_fields"])
+    print(f"Location resp:  HTTP {status_loc} -> {urllib.parse.unquote_plus(loc_hdr)}")
+    if status_loc >= 400 or "flash_error=" in loc_hdr:
+        raise SystemExit(f"DreamHome /location update failed: HTTP {status_loc} {loc_hdr}")
+
+    if not args.no_comment:
+        status_com, com_hdr, _ = http_post_form(f"{clean_url}/comment", payloads["comment_fields"])
+        print(f"Comment resp:   HTTP {status_com} -> {urllib.parse.unquote_plus(com_hdr)}")
+        if status_com >= 400:
+            raise SystemExit(f"DreamHome /comment update failed: HTTP {status_com} {com_hdr}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="find_plot.py",
@@ -1174,6 +1414,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_o.add_argument("--check-rcn", action="store_true", help="Also check GUGiK RCN nearby sales")
     p_o.add_argument("--out", required=True, help="Scratch output directory")
     p_o.set_defaults(func=cmd_ortho)
+
+    p_u = sub.add_parser(
+        "update-dreamhome",
+        help="POST high-confidence exact pin + conversation backlink comment to DreamHome.",
+    )
+    p_u.add_argument("--listing-url", required=True, help="DreamHome listing URL (/listing/<portal>/<id>)")
+    p_u.add_argument("--lat", type=float, required=True, help="Confirmed WGS84 latitude")
+    p_u.add_argument("--lon", type=float, required=True, help="Confirmed WGS84 longitude")
+    p_u.add_argument("--address", required=True, help="Confirmed street address label")
+    p_u.add_argument("--parcel-id", required=True, help="Confirmed EGiB ID_DZIALKI")
+    p_u.add_argument("--building-id", help="Optional EGiB ID_BUDYNKU")
+    p_u.add_argument(
+        "--conversation-id",
+        required=True,
+        help="Conversation ID or conversation://<id> backlink for human auditability",
+    )
+    p_u.add_argument(
+        "--confidence",
+        default="high",
+        choices=["high", "very-high"],
+        help="Confidence level (only high / very-high allowed)",
+    )
+    p_u.add_argument("--summary", help="Short verification note to include in note & comment")
+    p_u.add_argument(
+        "--preserve-threshold-m",
+        type=float,
+        default=50.0,
+        help="Distance threshold (m) above which an existing exact pin link is preserved in comments",
+    )
+    p_u.add_argument("--no-comment", action="store_true", help="Skip posting to /comment")
+    p_u.add_argument("--dry-run", action="store_true", help="Inspect existing pin and print payloads only")
+    p_u.set_defaults(func=cmd_update_dreamhome)
     return p
 
 

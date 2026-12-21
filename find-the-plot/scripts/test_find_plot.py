@@ -168,8 +168,102 @@ class TestParsersAndRendering(unittest.TestCase):
             ],
         )
         self.assertIn("data:image/jpeg;base64,", overlay_svg)
+        self.assertIn("xlink:href=\"data:image/jpeg;base64,", overlay_svg)
         self.assertIn("#00e5ff", overlay_svg)
         self.assertIn("#facc15", overlay_svg)
+
+
+class TestDreamHomeShortcutAndReliability(unittest.TestCase):
+    def test_haversine_m(self) -> None:
+        self.assertAlmostEqual(fp.haversine_m(52.23, 21.01, 52.23, 21.01), 0.0, places=3)
+        # ~0.01 deg lat is ~1112 m
+        d = fp.haversine_m(52.23, 21.01, 52.24, 21.01)
+        self.assertTrue(1050.0 < d < 1180.0, f"unexpected distance {d}")
+
+    def test_extract_dreamhome_exact_pin(self) -> None:
+        html_with_pin = """
+        <script>
+          const exactLat = 52.231;
+          const exactLon = 21.012;
+        </script>
+        <form method="post" action="/listing/portal_a/1001/location">
+          <textarea name="location">https:&#x2f;&#x2f;maps.example.test&#x2f;@52.231,21.012,18z</textarea>
+        </form>"""
+        pin = fp.extract_dreamhome_exact_pin(html_with_pin)
+        self.assertAlmostEqual(pin["lat"], 52.231)
+        self.assertAlmostEqual(pin["lon"], 21.012)
+        self.assertEqual(pin["link"], "https://maps.example.test/@52.231,21.012,18z")
+
+        html_empty = "<script>const exactLat = null; const exactLon = null;</script>"
+        pin_empty = fp.extract_dreamhome_exact_pin(html_empty)
+        self.assertIsNone(pin_empty["lat"])
+        self.assertIsNone(pin_empty["link"])
+
+    def test_build_dreamhome_update_payloads_preserves_far_old_pin(self) -> None:
+        far_old = {
+            "lat": 52.24,
+            "lon": 21.02,
+            "link": "https://maps.app.goo.gl/oldPinExample",
+        }
+        res = fp.build_dreamhome_update_payloads(
+            lat=52.23,
+            lon=21.01,
+            address="ul. Przykładowa 1, 00-001 Warszawa",
+            parcel_id="146516_8.0001.10",
+            building_id="146516_8.0001.100_BUD",
+            conversation_id="00000000-0000-0000-0000-000000000001",
+            confidence="very-high",
+            existing_pin=far_old,
+        )
+        # Must omit `location` so lat/lon + address + google_maps_url + note all persist
+        self.assertNotIn("location", res["location_fields"])
+        self.assertEqual(res["location_fields"]["use_exact"], "1")
+        self.assertEqual(res["location_fields"]["address"], "ul. Przykładowa 1, 00-001 Warszawa")
+        self.assertIn(
+            "conversation://00000000-0000-0000-0000-000000000001",
+            res["location_fields"]["note"],
+        )
+        self.assertTrue(res["preserved_old_pin"])
+        self.assertIn(
+            "from Antigravity, comment: old exact link https://maps.app.goo.gl/oldPinExample",
+            res["comment_fields"]["body"],
+        )
+
+    def test_build_dreamhome_update_payloads_skips_preserve_for_nearby_pin(self) -> None:
+        near_old = {
+            "lat": 52.23 + 0.0001,
+            "lon": 21.01 + 0.0001,
+            "link": "https://maps.example.test/@52.23,21.01,18z",
+        }
+        res = fp.build_dreamhome_update_payloads(
+            lat=52.23,
+            lon=21.01,
+            address="ul. Przykładowa 1, 00-001 Warszawa",
+            parcel_id="146516_8.0001.10",
+            conversation_id="conversation://00000000-0000-0000-0000-000000000001",
+            confidence="high",
+            existing_pin=near_old,
+        )
+        self.assertFalse(res["preserved_old_pin"])
+        self.assertNotIn("old exact link", res["comment_fields"]["body"])
+
+    def test_build_dreamhome_update_payloads_rejects_low_confidence(self) -> None:
+        with self.assertRaises(ValueError):
+            fp.build_dreamhome_update_payloads(
+                lat=52.23,
+                lon=21.01,
+                address="ul. Testowa 1",
+                parcel_id="146516_8.0001.10",
+                conversation_id="abc",
+                confidence="medium",
+            )
+
+    def test_blank_ortho_jpeg_detection(self) -> None:
+        # 28 KB at 1000x1000 is a solid-white GUGiK tile; 298 KB is real ortho
+        self.assertTrue(fp._is_likely_blank_ortho_jpeg(b"\xff" * 27_971, 1000))
+        self.assertFalse(fp._is_likely_blank_ortho_jpeg(b"\xff" * 298_013, 1000))
+        self.assertTrue(fp._is_likely_blank_ortho_jpeg(b"\xff" * 10_000, 600))
+        self.assertFalse(fp._is_likely_blank_ortho_jpeg(b"\xff" * 95_000, 600))
 
 
 if __name__ == "__main__":

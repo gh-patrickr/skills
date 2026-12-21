@@ -95,10 +95,74 @@ Inspect every generated `*_overlay.svg.png` with `read_file` and verify a 1-to-1
 If none of the first-pass candidates match visually:
 1. **Widen area tolerance** (`--tol 10` or `--tol 20`): brokers sometimes round, copy outdated numbers, or quote land-register area that differs slightly from digitized EGiB polygon geometry.
 2. **Expand spatial scope:** drop `--district` and run `--lat <PIN_LAT> --lon <PIN_LON> --radius-m 3500` to catch adjacent districts/communes (brokers frequently market border houses under a neighboring prestigious district).
-3. **Check composite multi-parcel plots:** some single-family properties span two adjacent parcels (e.g., main residential parcel + private access strip or split backyard) whose combined area equals the listed plot size. Check adjacent parcels touching promising buildings.
+3. **Check composite multi-parcel / leased-strip plots:** some single-family properties span two adjacent parcels (e.g., main residential parcel + front driveway strip or rear wooded municipal garden strip advertised as `"456 m² + 400 m²"`). Inspect adjacent parcels touching promising buildings and flag ownership vs. lease (`dzierżawa`) caveats.
 4. **Building-first search:** when plot area is missing or inaccurate, filter `wfs:budynki` near the pin by `KONDYGNACJE_NADZIEMNE` and footprint area (`usable_area / storeys ± 25%`), then inspect orthophotos of matching roofs.
+5. **Off-plan / under-construction developer estates:** if the listing shows 3D renders, `"stan deweloperski"`, or a handover date in the future, individual house plots are usually **not yet subdivided in EGiB** (`ID_BUDYNKU` absent) and the portal pin is often a district placeholder several km away:
+   - Search the web using exact marketing fingerprints (number of homes, shared park area, exact usable `m²` to two decimals, nearby landmarks/streets) to identify the developer project name and official site.
+   - Extract the developer's site coordinates and full unit roster (often embedded in the HTML/JS table or interactive map JSON) to match the exact unit number (`Dom #`) by unique plot `m²` and orientation.
+   - Locate the **parent EGiB parcel** containing the developer's site coordinates, match its polygon shape against the aerial site render, and check GUGiK RCN for a recent bulk land-acquisition transaction on that parent parcel.
 
-### Step 5 — Final Report Format
+### Step 5 — Auto-Update DreamHome Pin & Trace Backlink (High / Very-High Confidence)
+
+Whenever the listing comes from a live DreamHome instance (`http(s)://<host>:<port>/listing/<portal>/<id>`) and your verification reaches **`high`** or **`very-high`** confidence, immediately write the confirmed exact pin and a human-auditable conversation backlink (`conversation://<CONVERSATION_ID>`) back to DreamHome:
+
+#### Preferred One-Command Shortcut
+
+```bash
+python3 "<skill-dir>/scripts/find_plot.py" update-dreamhome \
+  --listing-url "<DREAMHOME_LISTING_URL>" \
+  --lat <LAT> --lon <LON> \
+  --address "<FULL_STREET_ADDRESS>" \
+  --parcel-id "<ID_DZIALKI>" \
+  --building-id "<ID_BUDYNKU>" \
+  --conversation-id "<CONVERSATION_ID>" \
+  --confidence high \
+  --summary "<1-LINE_EVIDENCE_SUMMARY>"
+```
+
+What `update-dreamhome` enforces automatically:
+- Refuses to write unless `--confidence` is `high` or `very-high`.
+- Fetches the live listing page first to check for a pre-existing human exact pin (`exactLat`, `exactLon`, and the saved map link in `<textarea name="location">`).
+- **Preserves conflicting old exact pins:** if an existing exact pin is already saved and lies **≥ 50 m** away (`--preserve-threshold-m 50`), it appends `from Antigravity, comment: old exact link <OLD_LINK>` to the comment so no prior human work is ever lost.
+- `POST`s the new exact pin to `/listing/<portal>/<id>/location` **without** `location=` so DreamHome persists `lat`, `lon` (precision `±10 m`), `address`, `google_maps_url`, `note` (with `conversation://<CONVERSATION_ID>`), and `use_exact=1`, immediately recalculating commutes.
+- `POST`s a full trace comment (`author=Antigravity`, address, parcel/building IDs, Geoportal & Google Maps links, `conversation://<CONVERSATION_ID>`, evidence, and any preserved old exact link) to `/listing/<portal>/<id>/comment`.
+- Supports `--dry-run` to preview payloads before mutating.
+
+#### Direct `curl` POST Shortcuts (Reference)
+
+```bash
+# 1) Save exact pin + address + note (omit `location` so lat/lon are never re-geocoded)
+curl -sS -i -X POST "<BASE_URL>/listing/<portal>/<id>/location" \
+  --data-urlencode "lat=<LAT>" \
+  --data-urlencode "lon=<LON>" \
+  --data-urlencode "address=<FULL_STREET_ADDRESS>" \
+  --data-urlencode "google_maps_url=https://www.google.com/maps/search/?api=1&query=<LAT>,<LON>" \
+  --data-urlencode "note=Antigravity (high) | parcel <ID_DZIALKI> | conversation://<CONVERSATION_ID>" \
+  --data-urlencode "use_exact=1"
+
+# 2) Add trace comment (include old-pin line whenever an existing exact pin was >= 50 m away)
+curl -sS -i -X POST "<BASE_URL>/listing/<portal>/<id>/comment" \
+  --data-urlencode "author=Antigravity" \
+  --data-urlencode "body=Antigravity exact location verified (high confidence): <FULL_STREET_ADDRESS>
+Parcel: <ID_DZIALKI>
+Geoportal: https://mapy.geoportal.gov.pl/imap/Imgp_2.html?identifyParcel=<ID_DZIALKI>
+Trace: conversation://<CONVERSATION_ID>
+from Antigravity, comment: old exact link <OLD_EXACT_LINK_IF_DIFFERENT>"
+```
+
+Expected response: `HTTP/1.1 303 See Other` with `location: /listing/<portal>/<id>?msg=Exact+location+saved+and+commute+recalculated.` (never treat `flash_error=` in the redirect header as success).
+
+### Step 6 — Known Errors, Gotchas & Field Cases
+
+- **GUGiK `HighResolution` WMS blank white tiles:** For some sectors (e.g., parts of Ursynów and southern Wilanów), `ORTO/WMS/HighResolution` returns a valid `image/jpeg` that is solid white (~10 KB at 600 px, ~28 KB at 1000 px, ~40 KB at 1200 px). `fetch_orthophoto` automatically detects low-entropy blank tiles (`< max(18 KB, 0.05 * width * height)`) and falls back to `ORTO/WMS/StandardResolution`.
+- **GUGiK RCN WFS `EPSG:2180` axis order:** `https://mapy.geoportal.gov.pl/wss/service/rcn` (WFS 1.1.0) requires **`(Northing, Easting)`** inside `<Box srsName="EPSG:2180"><coordinates>minN,minE maxN,maxE</coordinates></Box>`. Passing `(Easting, Northing)` queries transposed coordinates in another voivodeship and produces false hits.
+- **Warsaw BGiK WFS `punkty_adresowe` field names:** Unlike `wfs:dzialki` and `wfs:budynki` (which use `GEOMETRY`), `wfs:punkty_adresowe` uses geometry column `SHAPE`, street name `NAZWA_ULICY`, and house number `NUMER_PORZADKOWY`.
+- **SVG `<image>` compatibility in `rsvg-convert`:** Always include both `href` and `xlink:href` (with `xmlns:xlink="http://www.w3.org/1999/xlink"`) on embedded base64 orthophotos so `rsvg-convert` never rasterizes a blank white background.
+- **Rowhouse / semi-detached mirror-twin disambiguation & aerial parallax:** Aerial orthophotos exhibit ~2–3 m roof-tilt parallax relative to ground-level EGiB footprints. Never pick between mirror-image twins from roof alignment alone — cross-check interior-to-exterior rear step handedness, attic skylight slope side, front facade projection offset, and sightlines to neighboring roofs.
+- **DreamHome `location` vs. `lat`/`lon` precedence:** In `POST /listing/<portal>/<id>/location`, if the `location` field is non-empty, DreamHome ignores `lat`, `lon`, `address`, and `google_maps_url` and parses `location` alone. Always omit `location` when sending structured `lat` + `lon` + `address` + `google_maps_url` + `note`.
+- **Multiple DreamHome hosts (LAN production vs. local dev):** Always `POST` updates back to the **same host** (`scheme://host:port`) that the user supplied in the listing URL (e.g. `https://dreamhome.lan:9000` vs. `http://127.0.0.1:9000`) — local dev instances may have an older DB snapshot.
+
+### Step 7 — Final Report Format
 
 Present a concise, verifiable answer containing:
 1. **Confirmed Address & Cadastral IDs:**
@@ -113,4 +177,5 @@ Present a concise, verifiable answer containing:
    - Bullet list of matched architectural, roof, and site features confirmed against the listing floor plan/photos.
    - Clickable file link to the rendered orthophoto overlay image (`*_overlay.svg.png`) and candidate grid (`candidates_grid.svg.png`).
    - Note whether GUGiK RCN has any historical notarised transaction (`ms:dzialki` / `ms:budynki`) for the confirmed plot.
-4. **Confidence & Caveats:** If evidence is partial (e.g., no exterior photos or floor plan in the listing), state the confidence level and list the remaining runner-up parcel IDs honestly rather than guessing.
+4. **DreamHome Update Status:** Confirm whether the exact pin and conversation backlink comment were posted (and whether an older conflicting pin was preserved in comments).
+5. **Confidence & Caveats:** If evidence is partial (e.g., no exterior photos or floor plan in the listing, or off-plan subdivision pending), state the confidence level and list any runner-up parcel IDs or caveats honestly rather than guessing.
