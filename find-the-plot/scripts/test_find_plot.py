@@ -380,6 +380,61 @@ class TestFastPathHelpers(unittest.TestCase):
             with mock.patch.object(os, "getcwd", return_value="/"):
                 self.assertEqual(fp.detect_conversation_id(None), uid)
 
+    def test_street_cleaning_and_query_stem(self) -> None:
+        self.assertEqual(fp._clean_street_mention("Syta Bliźniak"), "Syta")
+        self.assertEqual(fp._clean_street_mention("Aleksandra Kostki Napierskiego Dom"), "Aleksandra Kostki Napierskiego")
+        self.assertIsNone(fp._clean_street_mention("name"))
+        self.assertEqual(fp._street_query_stem("Sytej"), "Syt")
+        self.assertEqual(fp._street_query_stem("Bruzdowej"), "Bruzdow")
+        self.assertEqual(fp._street_query_stem("Aleksandra Kostki Napierskiego"), "Napiersk")
+
+    def test_fingerprint_does_not_force_one_storey_when_pietro_present(self) -> None:
+        txt = "Dom 1-piętrowy z parterowym salonem i poddaszem użytkowym przy ul. Sytej Bliźniak"
+        f = fp.extract_listing_fingerprint(txt)
+        self.assertNotEqual(f["storeys_est"], 1)
+        self.assertTrue(f["has_attic"])
+        self.assertEqual(f["street_mentions"], ["Sytej"])
+
+    def test_undivided_2x_semi_detached_scores_well(self) -> None:
+        fpr = {"property_type": "semi-detached", "storeys_est": 2, "street_mentions": ["Prętowa"]}
+        undivided = {
+            "id_dzialki": "TWIN", "area_m2": 1200.0, "dist_m": 120.0, "addrs": ["ul. Prętowa 19P"],
+            "buildings": [{"rodzaj": "m", "floors": 2, "area": 254.0, "attached": 0, "share": 1.0}],
+        }
+        wrong = {
+            "id_dzialki": "WRONG", "area_m2": 600.0, "dist_m": 800.0, "addrs": ["ul. Inna 5"],
+            "buildings": [{"rodzaj": "m", "floors": 1, "area": 60.0, "attached": 0, "share": 1.0}],
+        }
+        ranked = fp.rank_matches([wrong, undivided], target_area=600.0, tol=48.0, usable_m2=240.0, fingerprint=fpr)
+        self.assertEqual(ranked[0]["id_dzialki"], "TWIN")
+        self.assertTrue(any("twin footprint" in w or "shared plot" in w for w in ranked[0]["why"]))
+
+    def test_dedup_pins_merges_close_and_keeps_distinct(self) -> None:
+        pins = fp.dedup_pins([(52.23, 21.01), (52.23 + 0.0001, 21.01 + 0.0001), (52.24, 21.02)])
+        self.assertEqual(len(pins), 2)
+
+    def test_build_enriched_record_keeps_empty_near_pin(self) -> None:
+        pf = {"type": "Feature", "properties": {"ID_DZIALKI": "146516_8.0001.1"},
+              "geometry": {"type": "Polygon", "coordinates": _sq(7_509_000.0, 5_779_000.0, 20.0, 25.0)}}
+        mp = fp.geometry_to_multipolygon(pf["geometry"])
+        rec = fp._build_enriched_record(
+            pfeature=pf, p_mp=mp, p_area=500.0, nationwide=False,
+            pins_xy=[(7_509_020.0, 5_779_010.0)], bfeats=[], afeats=[],
+            include_empty=False, include_empty_near_m=150.0,
+        )
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertTrue(rec["empty_building"])
+    def test_tiny_shed_penalized_and_poziom_phrase_safe(self) -> None:
+        f = fp.extract_listing_fingerprint("Na 1 poziomie znajduje się salon, kuchnia i łazienka.")
+        self.assertNotEqual(f["storeys_est"], 1)
+        shed = {"id_dzialki": "S", "area_m2": 283.0, "dist_m": 100.0, "addrs": [],
+                "buildings": [{"rodzaj": "m", "floors": 1, "area": 1.9, "attached": 0, "share": 1.0}]}
+        house = {"id_dzialki": "H", "area_m2": 283.0, "dist_m": 100.0, "addrs": [],
+                 "buildings": [{"rodzaj": "m", "floors": 2, "area": 110.0, "attached": 0, "share": 1.0}]}
+        ranked = fp.rank_matches([shed, house], target_area=283.0, tol=10.0, usable_m2=200.0, fingerprint={"property_type": "unknown"})
+        self.assertEqual(ranked[0]["id_dzialki"], "H")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,14 +34,14 @@ Use a scratch dir under the conversation (`<brain>/<conversation-id>/scratch/fin
 python3 "<skill-dir>/scripts/find_plot.py" auto "<LISTING_URL>" --out "<SCRATCH_DIR>"
 ```
 
-`auto` runs these steps deterministically (~20–60 s):
-- Fetches the listing and all grouped duplicate offers on the same host. Downloads photos, with floor plans saved as `floorplan_NN.jpg`. Builds `photos_contact_sheet.svg.png`.
-- Fingerprints the description: `property_type` (detached / semi-detached / terraced), `storeys_est`, `year_built`, features (pool, roof terrace, PV, garage…), street mentions (with Polish declension handling), estate names, Warsaw district or neighbourhood, and rental flag.
-- Picks Warsaw BGiK vs nationwide GUGiK from a ULDK check of the pin. Searches by plot area on a widening ladder: tolerance 0.6% → 2% → 5% of area (min 3 / 8 / 20 m²), first within a 2.5 km radius of the pin, then across the district.
-- Enriches every candidate with its buildings (floors, footprint, **attached neighbours**, and the share of a building that sits on the parcel — EGiB sometimes stores both halves of a semi-detached house as one building) plus EMUiA addresses.
-- **Scores** candidates on area delta, storeys, footprint ≈ usable/storeys, detached/semi/terraced vs attached count, street-name match, distance, RCN sale match, and the prior result.
-- Queries GUGiK RCN within 800 m for sales whose **plot area or usable area matches** the listing. These are often a direct lead to the address.
-- Renders `ortho_sheet.svg.png`: the top 6 candidates in one image (cyan = parcel, yellow dashed = EGiB building, red = address numbers). Writes `summary.json`, `matches.json` and `candidates_grid.svg.png`.
+`auto` runs these steps deterministically (~20–30 s median via OR-batched Warsaw WFS):
+- Fetches the listing and all grouped duplicate offers on the same host in parallel. Downloads photos in parallel (floor plans saved as `floorplan_NN.jpg`) and builds `photos_contact_sheet.svg.png`.
+- Fingerprints the description: `property_type` (detached / semi-detached / terraced), `storeys_est` + `has_attic` + `is_offplan`, `year_built`, features (pool, roof terrace, PV, garage…), cleaned street mentions (with Polish declension handling), estate names, Warsaw district or neighbourhood, and rental flag.
+- Collects **all distinct pins** across the primary listing and grouped duplicate offers (which often carry a street-level pin when the primary has a district centroid), picks Warsaw BGiK vs nationwide GUGiK via ULDK, and merges 6 fast candidate sources in parallel: tight plot area (±1.5%), wide area (±8%), 2× area (undivided semi-detached twin parcels), every parcel within 220 m of each distinct pin, tight district match, and parcels along any mentioned Warsaw street.
+- Enriches up to ~180 tiered candidates in ~3–5 s via OR-batched BBOX WFS queries: buildings (floors, footprint, **attached neighbours**, and `share` on parcel when EGiB records both twin halves as one building), EMUiA addresses, and keeps empty-building parcels near pins / exact areas for off-plan homes.
+- **Scores** candidates on area fit (including undivided 2× twin parcels & 2× twin footprints), storeys (attic-aware), footprint ≈ usable/storeys (penalizing tiny sheds < 25 m²), detached/semi/terraced vs attached/twin, street-name match, minimum distance to any grouped pin, RCN usable-area match, and any prior Antigravity result.
+- Queries GUGiK RCN in parallel within 500 m for notarised sales whose plot or usable area matches the listing.
+- Renders `ortho_sheet.svg.png`: the **top 9 candidates (3×3 grid)** in ONE image (cyan = parcel, yellow dashed = EGiB building, red = address numbers). Writes `summary.json`, `matches.json`, and `candidates_grid.svg.png`.
 
 If the output shows **PRIOR RESULT** (an earlier Antigravity comment), check that parcel first. If the photos agree, re-confirm and save. Don't search from scratch. Use `--blind` to deliberately ignore saved pins and prior results.
 
@@ -83,6 +83,7 @@ Go in this order. Each step is one command with compact table output:
 
 | Situation | Command |
 | --- | --- |
+| Match not in first 9 tiles (often in ranks 10–27) | `ortho --from-matches <dir>/matches.json --offset 9 --top 9 --out <dir>/ortho_p2` (one image read for ranks 10–18; `--offset 18` for 19–27) |
 | Area probably mistyped / rounded | `auto <URL> --out <dir> --tol 40` (or `--area <alt>`, e.g. the land-register figure) |
 | Border house / wrong district pin | `auto <URL> --out <dir> --radius-m 4000`, or `--district <name>`, or `--lat/--lon <better pin from a grouped offer>` |
 | Street known from text, number unknown | `street --name Syta [--area 273 --tol 10] --pin-lat .. --pin-lon .. --as-matches --out <dir>` then `ortho --from-matches <dir>/matches.json --out <dir>/ortho` |
@@ -95,6 +96,7 @@ Go in this order. Each step is one command with compact table output:
 ## Known errors & gotchas (already handled by the scripts)
 
 - **GUGiK HighResolution blank white tiles** (parts of Ursynów/Wilanów) → automatic fallback to StandardResolution.
+- **HTTP 400 on Warsaw BGiK WFS with `count=`:** `wms2.um.warszawa.pl` throws `HTTP 400 NoApplicableCode` when `count` is combined with ECQL `area(GEOMETRY)` and large result sets → `warsaw_wfs_query` automatically retries without `count`.
 - **HTTP 559 `MgConnectionFailedException` / timeouts** from GUGiK → `http_get_bytes` retries with backoff. Network errors in sweeps are logged as `warn:` and skipped.
 - **Axis order:** Warsaw CQL `BBOX(...)` needs the 6th `'EPSG:2178'` argument. GUGiK EGiB WFS 2.0 and RCN WFS 1.1 boxes take **(Northing, Easting)** in EPSG:2180. WMS 1.1.1 takes (E, N).
 - **Precision:** projected coordinates (~7.5e6 m) lose precision in naive shoelace centroids. Use `polygon_centroid` / `inner_point` (local origin).

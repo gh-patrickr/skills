@@ -25,6 +25,8 @@ All services below are official, free, public Polish geospatial endpoints operat
   ```text
   ID_DZIALKI LIKE '146516_8.%' AND area(GEOMETRY) BETWEEN 470 AND 476
   ```
+- **Avoid `count=` with `area(GEOMETRY)`:** Warsaw GeoServer returns `HTTP 400 NoApplicableCode` when `count` is combined with `area(GEOMETRY)` on larger result sets. Omit `count` (or retry without it on HTTP 400).
+- **Batched `OR` BBOX queries work cleanly:** combining 10–20 parcel bboxes as `BBOX(GEOMETRY,...) OR BBOX(GEOMETRY,...)` fetches buildings or address points ~15× faster than per-parcel requests.
 
 ### Warsaw District TERYT Prefixes (`ID_DZIALKI` prefix)
 

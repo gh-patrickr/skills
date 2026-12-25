@@ -73,10 +73,13 @@ def main() -> int:
     for r in res:
         k = r["rank"]
         buckets["top1" if k == 1 else "top3" if k and k <= 3 else "top6" if k and k <= 6 else
-                "found>6" if k else r["status"] if r["status"] != "ok" else "not-in-list"] += 1
+                "top9" if k and k <= 9 else "found>9" if k else r["status"] if r["status"] != "ok" else "not-in-list"] += 1
     total = len(res)
-    print(f"{total} listings")
-    for key in ("top1", "top3", "top6", "found>6", "not-in-list", "no-candidates", "timeout"):
+    top9_cum = buckets["top1"] + buckets["top3"] + buckets["top6"] + buckets["top9"]
+    found_cum = top9_cum + buckets["found>9"]
+    print(f"{total} listings (in top-9 sheet: {top9_cum}/{total} = {100.0 * top9_cum / max(total, 1):.0f}%, "
+          f"in matches: {found_cum}/{total} = {100.0 * found_cum / max(total, 1):.0f}%)")
+    for key in ("top1", "top3", "top6", "top9", "found>9", "not-in-list", "no-candidates", "timeout"):
         print(f"  {key:14s} {buckets[key]:4d}  ({100.0 * buckets[key] / max(total, 1):.0f}%)")
     print(f"  median runtime {sorted(r['s'] for r in res)[total // 2] if total else 0}s")
     return 0
