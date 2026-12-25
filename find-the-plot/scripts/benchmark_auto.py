@@ -38,6 +38,8 @@ def run_one(url: str, truth: str, out_root: Path, timeout: int) -> dict:
     rank = None
     n = 0
     stage = None
+    offplan = False
+    has_web_q = False
     try:
         matches = json.loads((out / "matches.json").read_text(encoding="utf-8"))
         n = len(matches)
@@ -45,10 +47,14 @@ def run_one(url: str, truth: str, out_root: Path, timeout: int) -> dict:
             if m["id_dzialki"] == truth:
                 rank = i
                 break
-        stage = json.loads((out / "summary.json").read_text(encoding="utf-8")).get("stage")
+        sm = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+        stage = sm.get("stage")
+        offplan = bool((sm.get("fingerprint") or {}).get("is_offplan"))
+        has_web_q = bool(sm.get("suggested_web_queries"))
     except (OSError, ValueError):
         pass
     return {"url": url, "truth": truth, "rank": rank, "n": n, "stage": stage,
+            "offplan": offplan, "has_web_q": has_web_q,
             "status": "ok" if n else "no-candidates", "s": round(time.time() - t0, 1)}
 
 
@@ -73,13 +79,15 @@ def main() -> int:
     for r in res:
         k = r["rank"]
         buckets["top1" if k == 1 else "top3" if k and k <= 3 else "top6" if k and k <= 6 else
-                "top9" if k and k <= 9 else "found>9" if k else r["status"] if r["status"] != "ok" else "not-in-list"] += 1
+                "top12" if k and k <= 12 else "found>12" if k else r["status"] if r["status"] != "ok" else "not-in-list"] += 1
     total = len(res)
-    top9_cum = buckets["top1"] + buckets["top3"] + buckets["top6"] + buckets["top9"]
-    found_cum = top9_cum + buckets["found>9"]
-    print(f"{total} listings (in top-9 sheet: {top9_cum}/{total} = {100.0 * top9_cum / max(total, 1):.0f}%, "
-          f"in matches: {found_cum}/{total} = {100.0 * found_cum / max(total, 1):.0f}%)")
-    for key in ("top1", "top3", "top6", "top9", "found>9", "not-in-list", "no-candidates", "timeout"):
+    top12_cum = buckets["top1"] + buckets["top3"] + buckets["top6"] + buckets["top12"]
+    found_cum = top12_cum + buckets["found>12"]
+    missed_offplan = sum(1 for r in res if r["rank"] is None and r.get("offplan"))
+    print(f"{total} listings (in top-12 sheet: {top12_cum}/{total} = {100.0 * top12_cum / max(total, 1):.0f}%, "
+          f"in matches: {found_cum}/{total} = {100.0 * found_cum / max(total, 1):.0f}%, "
+          f"missed off-plan w/ web fast-track: {missed_offplan})")
+    for key in ("top1", "top3", "top6", "top12", "found>12", "not-in-list", "no-candidates", "timeout"):
         print(f"  {key:14s} {buckets[key]:4d}  ({100.0 * buckets[key] / max(total, 1):.0f}%)")
     print(f"  median runtime {sorted(r['s'] for r in res)[total // 2] if total else 0}s")
     return 0

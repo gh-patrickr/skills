@@ -732,6 +732,29 @@ def parse_listing_html(raw_html: str, page_url: str = "") -> dict[str, Any]:
     else:
         desc = compact[:3000]
 
+    # Sanity-check header plot area against Polish description (catches portal typos like 41900 vs 419 m2)
+    desc_plot_m2 = None
+    for pat in (
+        r"(?:powierzchnia\s+działki|działk[ai])\s*[:\-]?\s*(?:o\s+powierzchni\s+(?:ok\.?\s*)?)?(\d+(?:[.,]\d+)?)\s*(?:m[²2]|mkw)",
+        r"\bplot(?:\s+area)?\s*[:\-]?\s*(\d+(?:[.,]\d+)?)\s*m[²2]",
+    ):
+        m_dp = re.search(pat, desc, re.I)
+        if m_dp:
+            val = float(m_dp.group(1).replace(",", "."))
+            if 50.0 <= val <= 50_000.0:
+                desc_plot_m2 = val
+                break
+    plot_typo_repaired = None
+    if desc_plot_m2 is not None and (
+        plot_m2 is None
+        or plot_m2 > 10_000.0
+        or plot_m2 < 60.0
+        or (plot_m2 > 5000.0 and abs(plot_m2 / 100.0 - desc_plot_m2) < 1.5)
+    ):
+        if plot_m2 is not None and plot_m2 != desc_plot_m2:
+            plot_typo_repaired = (plot_m2, desc_plot_m2)
+        plot_m2 = desc_plot_m2
+
     existing_pin = extract_dreamhome_exact_pin(raw_html)
     prior = extract_prior_antigravity_result(raw_html)
 
@@ -739,6 +762,7 @@ def parse_listing_html(raw_html: str, page_url: str = "") -> dict[str, Any]:
         "url": page_url,
         "title": title,
         "plot_area_m2": plot_m2,
+        "plot_typo_repaired": plot_typo_repaired,
         "usable_area_m2": usable_m2,
         "lat": lat,
         "lon": lon,
@@ -849,6 +873,14 @@ def _clean_street_mention(raw: str) -> str | None:
     return cleaned
 
 
+_WARSAW_SUBURBS: tuple[str, ...] = (
+    "konstancin", "kepa oborska", "piaseczno", "jozefoslaw", "julianow", "mysiadlo",
+    "lady", "raszyn", "dawidy", "lesznowola", "stara iwiczna", "nowa iwiczna", "zalesie",
+    "lomianki", "izabelin", "stare babice", "ozarow", "pruszkow", "michalowice",
+    "marki", "zabki", "zielonka", "kobylka", "sulejowek", "jozefow", "otwock", "wiazowna",
+)
+
+
 def extract_listing_fingerprint(text: str) -> dict[str, Any]:
     """Derive structured search filters from listing title + description text (PL/EN)."""
     norm = " " + normalize_ascii(text) + " "
@@ -881,7 +913,9 @@ def extract_listing_fingerprint(text: str) -> dict[str, Any]:
         levels = max(levels, 3)
     if has_attic and levels in (0, 1):
         levels = 2
-    m_kond = re.search(r"\b(?:(?<!na\s)([1-4])\s*kondygnacj\w*|([2-4])\s*poziom\w*)\b", norm)
+    m_kond = re.search(
+        r"\b(?:(?<!na\s)([1-4])\s*kondygnacj\w*(?!\s+podziemn)|([2-4])\s*poziom\w*)\b", norm
+    )
     if storeys is None and m_kond:
         storeys = int(m_kond.group(1) or m_kond.group(2))
     if storeys is None and levels:
@@ -927,8 +961,20 @@ def extract_listing_fingerprint(text: str) -> dict[str, Any]:
             district = district or dist
             break
 
+    suburb = None
+    for sub in _WARSAW_SUBURBS:
+        if re.search(r"\b" + re.escape(sub) + r"\b", norm):
+            suburb = sub
+            break
+
+    usable_2dec = re.findall(r"\b(\d{2,3}[.,]\d{2})\s*(?:m[²2]|mkw)", text)
     is_offplan = bool(
-        re.search(r"stan\s+dewelopersk|w\s+budowie|oddanie\s+(?:w\s+|do\s+)?202[6-9]|planowane\s+oddanie", norm)
+        re.search(
+            r"stan\s+dewelopersk|w\s+budowie|oddanie\s+(?:w\s+|do\s+)?202[6-9]|planowane\s+oddanie|"
+            r"termin\s+realizacji|rynek\s+pierwotny|etap\s+(?:[ivx]+|\d)|inwestycj[aei]\s+[a-z]",
+            norm,
+        )
+        or (usable_2dec and re.search(r"\b(?:inwestycj|deweloper|osiedl|domow|etap)\w*", norm))
     )
 
     return {
@@ -936,12 +982,14 @@ def extract_listing_fingerprint(text: str) -> dict[str, Any]:
         "storeys_est": storeys,
         "has_attic": has_attic,
         "is_offplan": is_offplan,
+        "usable_2dec": usable_2dec[:4],
         "year_built": year,
         "features": feats,
         "street_mentions": streets[:8],
         "estate_names": estates[:4],
         "warsaw_district": district,
         "neighbourhood": neighbourhood,
+        "suburb_commune": suburb,
         "is_rental": bool(re.search(r"wynaj|for rent|najem|rent\b", norm)),
     }
 
@@ -1414,8 +1462,13 @@ def summarize_buildings(
             floors = None
         if floors_filter is not None and floors is not None and floors != floors_filter:
             continue
+        # Only count touching residential buildings (not attached garages/sheds on the same plot)
         attached = sum(
-            1 for of, o_mp in parsed if of is not bf and polygons_touch(b_mp, o_mp)
+            1
+            for of, o_mp in parsed
+            if of is not bf
+            and (of.get("properties", {}).get("RODZAJ") or "").lower() in ("m", "mieszkalny", "")
+            and polygons_touch(b_mp, o_mp)
         )
         bminx, bminy, bmaxx, bmaxy = coords_bbox(b_mp)
         out.append(
@@ -1763,6 +1816,9 @@ def score_candidate(
     score = 0.0
     why: list[str] = []
     shared_2x = False
+    blds = m.get("buildings", [])
+    res_blds = [b for b in blds if (b.get("rodzaj") or "").lower() in ("m", "mieszkalny")]
+    main = main_residential(blds)
     if target_area:
         d = abs(m["area_m2"] - target_area)
         rel = d / target_area
@@ -1770,21 +1826,32 @@ def score_candidate(
         s1 = 4.0 * max(0.0, 1.0 - rel / 0.04)
         s2_cap = 3.2 if ptype == "semi-detached" else (2.0 if ptype in ("terraced", "unknown") else 0.0)
         s2 = s2_cap * max(0.0, 1.0 - rel2 / 0.04)
-        if s2 > s1 and s2 > 0:
+        comp_sum = m.get("composite_sum")
+        s_comp = 0.0
+        if comp_sum:
+            rel_c = abs(comp_sum - target_area) / target_area
+            s_comp = 3.8 * max(0.0, 1.0 - rel_c / 0.03)
+        if s_comp > max(s1, s2) and s_comp > 0:
+            score += s_comp
+            partners = "+".join(m.get("composite_partners", []))
+            why.append(f"composite +{partners}={comp_sum:.0f}m2")
+        elif s2 > s1 and s2 > 0:
             score += s2
             shared_2x = True
             why.append(f"shared plot? {m['area_m2']:.0f}~2x listed")
+        elif fp.get("is_offplan") and main is None and m["area_m2"] >= target_area * 1.5:
+            # Unsubdivided developer parent parcel is naturally larger than 1 unit's plot
+            score += 1.5
+            why.append(f"off-plan parent? {m['area_m2']:.0f}m2")
         else:
             score += s1
             if s1 <= 0:
                 score -= min(2.5, max(0.0, rel - 0.04) * 5.0)
             why.append(f"area d={d:.1f}")
-    blds = m.get("buildings", [])
-    res_blds = [b for b in blds if (b.get("rodzaj") or "").lower() in ("m", "mieszkalny")]
-    main = main_residential(blds)
     if main is None:
-        score -= 0.5 if fp.get("is_offplan") else 1.8
-        why.append("no EGiB bldg (off-plan?)" if fp.get("is_offplan") else "no building")
+        # Neutral baseline: an undigitized new-build shouldn't lose -7 pts against built neighbours
+        score += 2.2 if fp.get("is_offplan") else 1.2
+        why.append("no EGiB bldg (off-plan?)" if fp.get("is_offplan") else "no EGiB bldg yet")
     else:
         if (main.get("rodzaj") or "").lower() in ("m", "mieszkalny"):
             score += 1.0
@@ -2253,7 +2320,8 @@ def render_match_sheet(
 
     with ThreadPoolExecutor(max_workers=6) as ex:
         tiles = list(ex.map(lambda im: ortho_tile_for_match(im[1], half, size_px, _label(*im)), enumerate(sel)))
-    return build_ortho_sheet(tiles, out_dir / f"{name}.svg", cols=3, tile_px=size_px)
+    cols = 4 if len(tiles) > 9 else 3
+    return build_ortho_sheet(tiles, out_dir / f"{name}.svg", cols=cols, tile_px=size_px)
 
 
 # ---------------------------------------------------------------------------
@@ -2991,29 +3059,35 @@ def _fetch_street_parcels_warsaw(
         return []
     if pins_xy:
         pts.sort(key=lambda xy: _min_pin_dist(xy[0], xy[1], pins_xy) or 0.0)
-    pts = pts[:120]
+    pts = pts[:320]
 
-    chunks = [pts[i : i + 20] for i in range(0, len(pts), 20)]
+    chunks = [pts[i : i + 25] for i in range(0, len(pts), 25)]
 
-    def _chunk_parcels(ch: list[tuple[float, float]]) -> list[dict[str, Any]]:
+    def _chunk_parcels(ch: list[tuple[float, float]]) -> list[tuple[dict[str, Any], list[tuple[float, float]]]]:
         cql = " OR ".join(_bbox_cql("GEOMETRY", x - 0.5, y - 0.5, x + 0.5, y + 0.5) for x, y in ch)
-        return _safe(lambda: warsaw_wfs_query("wfs:dzialki", cql).get("features", []), [])
+        flist = _safe(lambda: warsaw_wfs_query("wfs:dzialki", cql).get("features", []), [])
+        return [(pf, ch) for pf in flist]
 
     found: dict[str, dict[str, Any]] = {}
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        for flist in ex.map(_chunk_parcels, chunks):
-            for pf in flist:
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for pairs in ex.map(_chunk_parcels, chunks):
+            for pf, ch in pairs:
                 pid = pf.get("properties", {}).get("ID_DZIALKI")
                 if not pid or pid in found:
                     continue
-                a, x, y = _feat_area_xy(pf)
-                if not (80.0 <= a <= 30000.0):
+                mp = geometry_to_multipolygon(pf["geometry"])
+                # Keep only parcels that actually contain one of the street's address points
+                if not any(point_in_multipolygon(ax, ay, mp) for ax, ay in ch):
                     continue
+                a = multipolygon_area(mp)
+                if not (80.0 <= a <= 40000.0):
+                    continue
+                x, y = ring_centroid(mp[0][0])
                 d = _min_pin_dist(x, y, pins_xy)
-                near = d is not None and d <= 400.0
+                near = d is not None and d <= 450.0
                 area_ok = (
                     area is None
-                    or abs(a - area) / area <= 0.35
+                    or abs(a - area) / area <= 0.40
                     or (want_double and abs(a - 2.0 * area) / (2.0 * area) <= 0.25)
                 )
                 if near or area_ok:
@@ -3021,23 +3095,208 @@ def _fetch_street_parcels_warsaw(
     return list(found.values())
 
 
+def _fetch_building_fp_parcels_warsaw(
+    usable_m2: float | None,
+    storeys_est: int | None,
+    pins_xy: list[tuple[float, float]],
+    want_double: bool,
+    radius_m: float = 1000.0,
+) -> list[dict[str, Any]]:
+    """Find Warsaw parcels containing residential buildings matching usable/storeys near pins.
+
+    Recovers listings whose broker-quoted plot area is missing, rounded by 10-35%, or composite.
+    """
+    if not usable_m2 or not pins_xy:
+        return []
+    exp = float(usable_m2) / float(storeys_est or 2)
+    # Gross EGiB footprint often exceeds usable/storeys (walls, garage, stairs -> 0.55x..1.70x)
+    lo1, hi1 = max(45.0, exp * 0.55), exp * 1.70
+    area_clause = f"area(GEOMETRY) BETWEEN {lo1:.1f} AND {hi1:.1f}"
+    if want_double:
+        lo2, hi2 = max(90.0, exp * 1.60), exp * 2.75
+        area_clause = f"({area_clause} OR area(GEOMETRY) BETWEEN {lo2:.1f} AND {hi2:.1f})"
+    xs = [p[0] for p in pins_xy[:3]]
+    ys = [p[1] for p in pins_xy[:3]]
+    bbox_cql = _bbox_cql("GEOMETRY", min(xs) - radius_m, min(ys) - radius_m, max(xs) + radius_m, max(ys) + radius_m)
+    cql = f"{bbox_cql} AND RODZAJ='m' AND {area_clause}"
+    bfeats = _safe(lambda: warsaw_wfs_query("wfs:budynki", cql).get("features", []), [])
+    scored_pts: list[tuple[float, float, float]] = []
+    for bf in bfeats:
+        try:
+            mp = geometry_to_multipolygon(bf["geometry"])
+        except (KeyError, ValueError):
+            continue
+        ba = multipolygon_area(mp)
+        bx, by = polygon_centroid(mp[0][0])
+        d = _min_pin_dist(bx, by, pins_xy) or 0.0
+        if d > radius_m * 1.15:
+            continue
+        fit = min(abs(ba - exp) / exp, abs(ba - 2.0 * exp) / (2.0 * exp) + 0.08 if want_double else 9.0)
+        scored_pts.append((fit + d / 750.0, bx, by))
+    scored_pts.sort(key=lambda r: r[0])
+    pts = [(x, y) for _, x, y in scored_pts[:130]]
+    if not pts:
+        return []
+    chunks = [pts[i : i + 25] for i in range(0, len(pts), 25)]
+
+    def _chunk_p(ch: list[tuple[float, float]]) -> list[tuple[dict[str, Any], list[tuple[float, float]]]]:
+        cq = " OR ".join(_bbox_cql("GEOMETRY", x - 0.5, y - 0.5, x + 0.5, y + 0.5) for x, y in ch)
+        flist = _safe(lambda: warsaw_wfs_query("wfs:dzialki", cq).get("features", []), [])
+        return [(pf, ch) for pf in flist]
+
+    found: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for pairs in ex.map(_chunk_p, chunks):
+            for pf, ch in pairs:
+                pid = pf.get("properties", {}).get("ID_DZIALKI")
+                if not pid or pid in found:
+                    continue
+                mp = geometry_to_multipolygon(pf["geometry"])
+                # Strictly keep only parcels that actually contain one of the matched building centroids
+                if any(point_in_multipolygon(bx, by, mp) for bx, by in ch):
+                    found[pid] = pf
+    return list(found.values())
+
+
+def detect_composite_parcels(
+    matches: list[dict[str, Any]],
+    pool: dict[str, list[Any]],
+    target_area: float | None,
+    in_warsaw: bool,
+) -> int:
+    """Detect touching 2-parcel (or consecutive split) sums matching target_area +-2.5%.
+
+    Catches composite listings like 'main parcel + garden/driveway strip' (e.g. 373+20=393 m2,
+    330+242=572 m2, 264+155=419 m2, or 4 consecutive splits 12/15..12/18=1592 m2).
+    """
+    if not target_area or target_area < 80.0:
+        return 0
+    tol = max(4.0, 0.025 * target_area)
+    # Build candidate pool of all known parcels + fetch immediate neighbours for sub-area candidates
+    sub_cands = [
+        m for m in matches
+        if 0.20 * target_area <= m["area_m2"] <= 0.96 * target_area
+        and m.get("buildings")
+        and ((m.get("dist_m") is not None and m["dist_m"] <= 1150.0) or "street" in (m.get("sources") or []))
+    ]
+    if not sub_cands:
+        return 0
+
+    all_p: dict[str, tuple[list[Any], float, tuple[float, float, float, float]]] = {}
+
+    def _reg(pid: str, geom: dict[str, Any]) -> None:
+        if pid in all_p:
+            return
+        try:
+            mp = geometry_to_multipolygon(geom)
+        except (KeyError, ValueError):
+            return
+        all_p[pid] = (mp, multipolygon_area(mp), coords_bbox(mp))
+
+    for pid, (f, _tags) in pool.items():
+        _reg(pid, f["geometry"])
+
+    if in_warsaw:
+        need = [m for m in sub_cands if "local" not in (m.get("sources") or [])][:45]
+        chunks = [need[i : i + 15] for i in range(0, len(need), 15)]
+
+        def _fetch_nb(ch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            boxes = []
+            for m in ch:
+                mp = geometry_to_multipolygon(m["parcel_geom"])
+                x0, y0, x1, y1 = coords_bbox(mp)
+                boxes.append(_bbox_cql("GEOMETRY", x0 - 2.0, y0 - 2.0, x1 + 2.0, y1 + 2.0))
+            return _safe(lambda: warsaw_wfs_query("wfs:dzialki", " OR ".join(boxes)).get("features", []), [])
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for flist in ex.map(_fetch_nb, chunks):
+                for f in flist:
+                    pid = f.get("properties", {}).get("ID_DZIALKI")
+                    if pid:
+                        _reg(pid, f["geometry"])
+
+    hits = 0
+    for m in sub_cands:
+        pid = m["id_dzialki"]
+        if pid not in all_p:
+            _reg(pid, m["parcel_geom"])
+        mp_a, area_a, bb_a = all_p[pid]
+        obreb_a = pid.rsplit(".", 1)[0]
+        # Gather touching neighbours in same obreb
+        touching: list[tuple[str, float]] = []
+        for npid, (mp_b, area_b, bb_b) in all_p.items():
+            if npid == pid or not npid.startswith(obreb_a + "."):
+                continue
+            if not _bbox_overlaps(bb_a, bb_b, pad=0.6):
+                continue
+            if polygons_touch(mp_a, mp_b, tol_m=0.5):
+                touching.append((npid, area_b))
+        best: tuple[float, float, list[str]] | None = None
+        for npid, area_b in touching:
+            s = area_a + area_b
+            err = abs(s - target_area)
+            if err <= tol and (best is None or err < best[0]):
+                best = (err, s, [npid.rsplit(".", 1)[-1]])
+        # Also check same-parent-split group (e.g. 12/15 + 12/16 + 12/17 + 12/18)
+        if best is None and "/" in pid:
+            base = pid.rsplit("/", 1)[0] + "/"
+            siblings = [
+                (spid, sa) for spid, (_smp, sa, sbb) in all_p.items()
+                if spid.startswith(base) and _bbox_overlaps(bb_a, sbb, pad=45.0)
+            ]
+            if 2 <= len(siblings) <= 6:
+                tot = sum(sa for _, sa in siblings)
+                err = abs(tot - target_area)
+                if err <= tol:
+                    best = (err, tot, [sp.rsplit(".", 1)[-1] for sp, _ in siblings if sp != pid])
+        if best is not None:
+            m["composite_sum"] = round(best[1], 2)
+            m["composite_partners"] = best[2]
+            hits += 1
+    return hits
+
+
+def suggest_offplan_web_queries(info: dict[str, Any]) -> list[str]:
+    """Generate 2-3 high-signal web queries for off-plan / unsubdivided developer estates."""
+    fp = info.get("fingerprint", {})
+    loc = fp.get("neighbourhood") or fp.get("warsaw_district") or fp.get("suburb_commune") or "Warszawa"
+    usable = info.get("usable_area_m2")
+    u2 = fp.get("usable_2dec") or []
+    estates = fp.get("estate_names") or []
+    streets = fp.get("street_mentions") or []
+    queries: list[str] = []
+    if estates:
+        queries.append(f'"{estates[0]}" {loc} ulica OR adres OR działka OR domy')
+    if u2:
+        queries.append(f'"{u2[0]}" "{loc}" dom OR bliźniak OR inwestycja OR dane.gov.pl')
+    elif usable:
+        queries.append(f'"{int(round(usable))}" "{loc}" inwestycja OR osiedle OR deweloper ulica OR działka')
+    if streets:
+        queries.append(f'"{streets[0]}" "{loc}" inwestycja OR deweloper OR domy')
+    return queries[:3]
+
+
 def collect_candidate_pool(
     *,
     area: float | None,
+    usable_m2: float | None = None,
+    storeys_est: int | None = None,
     pins: list[tuple[float, float]],
     in_warsaw: bool,
     district: str | None,
     street_mentions: list[str] | None = None,
     radius_m: float = 3000.0,
-    local_m: float = 220.0,
+    local_m: float = 260.0,
     tol: float | None = None,
     want_double: bool = True,
+    is_offplan: bool = False,
 ) -> tuple[dict[str, list[Any]], str]:
     """Merge fast candidate sources in parallel into one pool {pid: [feature, {tags}]}.
 
-    Sources: `area_tight` (+-1.5% within radius), `area` (+-8%), `area2x` (~2x plot for
-    undivided semi-detached), `local` (every parcel near ANY grouped pin), `district`
-    (tight area across Warsaw district), and `street` (parcels along mentioned streets).
+    Sources: `area_tight` (+-1.5% within radius), `area` (+-13%), `area2x` (~2x plot for
+    undivided semi-detached), `bldg_fp` (buildings matching usable/storeys within 950 m),
+    `local` (every parcel near ANY grouped pin), `district` (tight area across Warsaw
+    district), and `street` (parcels along mentioned streets).
     """
     pool: dict[str, list[Any]] = {}
     used: list[str] = []
@@ -3052,9 +3311,9 @@ def collect_candidate_pool(
             n += 1
         used.append(f"{tag}:{n}")
 
-    tol_tight = max(4.0, 0.015 * area) if area else 0.0
-    tol_a = tol or (max(12.0, 0.08 * area) if area else 0.0)
-    tol_2 = max(15.0, 0.06 * 2.0 * area) if area else 0.0
+    tol_tight = max(7.0, 0.025 * area) if area else 0.0
+    tol_a = tol or (max(15.0, 0.13 * area) if area else 0.0)
+    tol_2 = max(18.0, 0.07 * 2.0 * area) if area else 0.0
     lat = pins[0][0] if pins else None
     lon = pins[0][1] if pins else None
 
@@ -3085,12 +3344,21 @@ def collect_candidate_pool(
                             "wfs:dzialki", build_warsaw_parcel_cql(2.0 * area, tol_2, bbox_2178=b)
                         ).get("features", []),
                     ))
+            if usable_m2:
+                b_rad = 1400.0 if not area else 950.0
+                tasks.append((
+                    "bldg_fp",
+                    lambda r=b_rad: _fetch_building_fp_parcels_warsaw(
+                        usable_m2, storeys_est, pins_xy, want_double, radius_m=r
+                    ),
+                ))
+            loc_r = max(local_m, 400.0) if is_offplan else local_m
             for idx, (cx, cy) in enumerate(pins_xy[:4]):
                 tasks.append((
                     "local" if idx == 0 else f"local_g{idx}",
-                    lambda x=cx, y=cy: [
-                        f for f in fetch_parcels_bbox(False, x - local_m, y - local_m, x + local_m, y + local_m)
-                        if 80.0 <= _feat_area_xy(f)[0] <= 30000.0
+                    lambda x=cx, y=cy, lr=loc_r: [
+                        f for f in fetch_parcels_bbox(False, x - lr, y - lr, x + lr, y + lr)
+                        if 80.0 <= _feat_area_xy(f)[0] <= 40000.0
                     ],
                 ))
         if area and district:
@@ -3098,15 +3366,17 @@ def collect_candidate_pool(
             tasks.append((
                 "district",
                 lambda t=teryt: warsaw_wfs_query(
-                    "wfs:dzialki", build_warsaw_parcel_cql(area, max(4.0, 0.01 * area), teryt_prefix=t)
+                    "wfs:dzialki", build_warsaw_parcel_cql(area, max(5.0, 0.015 * area), teryt_prefix=t)
                 ).get("features", []),
             ))
         if street_mentions:
             tasks.append((
                 "street",
-                lambda: _fetch_street_parcels_warsaw(street_mentions, pins_xy, radius_m, area, want_double),
+                lambda: _fetch_street_parcels_warsaw(
+                    street_mentions, pins_xy, radius_m, None if is_offplan else area, want_double
+                ),
             ))
-        with ThreadPoolExecutor(max_workers=6) as ex:
+        with ThreadPoolExecutor(max_workers=7) as ex:
             results = list(ex.map(lambda item: (item[0], _safe(item[1], [])), tasks))
         for tag, feats in results:
             norm_tag = "local" if tag.startswith("local") else tag
@@ -3133,7 +3403,7 @@ def collect_candidate_pool(
                 a_hits.append(f)
             if area and want_double and abs(a - 2.0 * area) <= tol_2:
                 a2_hits.append(f)
-            if any(abs(x - px) <= local_m and abs(y - py) <= local_m for px, py in pins_xy) and 80.0 <= a <= 30000.0:
+            if any(abs(x - px) <= local_m and abs(y - py) <= local_m for px, py in pins_xy) and 80.0 <= a <= 40000.0:
                 loc.append(f)
         add(t_hits, "area_tight")
         add(a_hits, "area")
@@ -3147,10 +3417,10 @@ def preselect_pool(
     pool: dict[str, list[Any]],
     area: float | None,
     pins_xy: list[tuple[float, float]],
-    local_cap: int = 60,
-    area_cap: int = 110,
+    local_cap: int = 75,
+    area_cap: int = 185,
 ) -> list[tuple[dict[str, Any], set[str]]]:
-    """Tiered pre-ranking so tight-area and street matches are never crowded out by wide matches."""
+    """Tiered pre-ranking so street, tight-area, and building-footprint hits are never crowded out."""
     rows = []
     for f, tags in pool.values():
         a, x, y = _feat_area_xy(f)
@@ -3175,13 +3445,15 @@ def preselect_pool(
             n += 1
 
     # Tier 1: mentioned street parcels (area-fit + proximity)
-    take(sorted((r for r in rows if "street" in r[1]), key=lambda r: r[3] / 0.04 + r[2] / 1200.0), 40)
-    # Tier 2: tight area & district matches (never crowded out by wide-tolerance noise)
-    take(sorted((r for r in rows if "area_tight" in r[1] or "district" in r[1]), key=lambda r: r[3] / 0.02 + r[2] / 2500.0), 60)
-    # Tier 3: local parcels around all distinct pins
+    take(sorted((r for r in rows if "street" in r[1]), key=lambda r: r[3] / 0.04 + r[2] / 1200.0), 140)
+    # Tier 2: tight area & district matches
+    take(sorted((r for r in rows if "area_tight" in r[1] or "district" in r[1]), key=lambda r: r[3] / 0.02 + r[2] / 2500.0), 140)
+    # Tier 3: building-footprint matched parcels (recovers bad/missing/composite plot areas!)
+    take(sorted((r for r in rows if "bldg_fp" in r[1]), key=lambda r: r[2] / 600.0 + min(r[3], 0.5)), 120)
+    # Tier 4: local parcels around all distinct pins
     take(sorted((r for r in rows if "local" in r[1]), key=lambda r: r[2]), local_cap)
-    # Tier 4: remaining wide-area & 2x-area matches
-    rem = max(20, area_cap - max(0, len(sel) - local_cap))
+    # Tier 5: remaining wide-area & 2x-area matches
+    rem = max(40, area_cap - max(0, len(sel) - local_cap))
     take(sorted(rows, key=lambda r: r[3] / 0.05 + r[2] / 1500.0), rem)
     return sel
 
@@ -3192,6 +3464,9 @@ def cmd_auto(args: argparse.Namespace) -> int:
     out.mkdir(parents=True, exist_ok=True)
     info = inspect_listing(args.url, out, max_photos=args.max_photos)
     print_listing_summary(info, out)
+    if info.get("plot_typo_repaired"):
+        old_a, new_a = info["plot_typo_repaired"]
+        print(f"Note:        repaired likely portal plot-area typo {old_a} -> {new_a} m2 from Polish description")
     fp = info.get("fingerprint", {})
     area = args.area or info.get("plot_area_m2")
     if not area:
@@ -3222,9 +3497,20 @@ def cmd_auto(args: argparse.Namespace) -> int:
     lat, lon = pins[0] if pins else (None, None)
 
     district = args.district or fp.get("warsaw_district")
-    in_warsaw = is_warsaw_point(lat, lon) if lat is not None else bool(district)
+    # Check ALL pins & title for Warsaw vs suburbs (a suburb in title or a non-Warsaw pin switches to nationwide)
+    title_norm = " " + normalize_ascii(info.get("title", "") + " " + " ".join(info.get("areas") or [])) + " "
+    suburb_in_title = fp.get("suburb_commune") and re.search(r"\b" + re.escape(fp["suburb_commune"]) + r"\b", title_norm)
+    non_warsaw_pins = [p for p in pins if not is_warsaw_point(p[0], p[1])]
+    if non_warsaw_pins:
+        in_warsaw = False
+        pins = non_warsaw_pins + [p for p in pins if p not in non_warsaw_pins]
+        lat, lon = pins[0]
+    elif suburb_in_title or (fp.get("suburb_commune") and not district):
+        in_warsaw = False
+    else:
+        in_warsaw = bool(pins) or bool(district)
     print(f"\nMode: {'Warsaw BGiK' if in_warsaw else 'nationwide GUGiK'} | area={area} usable={usable} "
-          f"pins={len(pins)} ({lat},{lon}) district={district}")
+          f"pins={len(pins)} ({lat},{lon}) district={district} suburb={fp.get('suburb_commune')} offplan={fp.get('is_offplan')}")
 
     # Kick off RCN in parallel while we fetch & enrich candidates (adds ~0s wall time)
     rcn_future = None
@@ -3238,6 +3524,8 @@ def cmd_auto(args: argparse.Namespace) -> int:
 
     pool, stage = collect_candidate_pool(
         area=area,
+        usable_m2=usable,
+        storeys_est=fp.get("storeys_est"),
         pins=pins,
         in_warsaw=in_warsaw,
         district=district,
@@ -3246,6 +3534,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
         local_m=args.local_m,
         tol=args.tol,
         want_double=fp.get("property_type") in ("semi-detached", "terraced", "unknown"),
+        is_offplan=bool(fp.get("is_offplan")),
     )
     print(f"Candidate pool: {stage}")
     nationwide = not in_warsaw
@@ -3256,17 +3545,23 @@ def cmd_auto(args: argparse.Namespace) -> int:
         nationwide=nationwide,
         pins_xy=pins_xy,
         include_empty=bool(fp.get("is_offplan")),
-        include_empty_near_m=150.0,
-        include_empty_exact_pct=0.015,
+        include_empty_near_m=300.0 if fp.get("is_offplan") else 150.0,
+        include_empty_exact_pct=0.02,
         target_area=area,
+        batch_size=15,
     )
     matches = []
     for (_feat, tags), m in zip(selected, enriched):
         if m:
             m["sources"] = sorted(tags)
             matches.append(m)
-    print(f"  -> {len(matches)} enriched candidates (from {len(pool)} parcels, {len(selected)} preselected)")
-    tol_used = args.tol or max(12.0, 0.08 * area) if area else 0.0
+    comp_hits = detect_composite_parcels(matches, pool, area, in_warsaw)
+    print(
+        f"  -> {len(matches)} enriched candidates (from {len(pool)} parcels, {len(selected)} preselected"
+        + (f", {comp_hits} composite A+B hits" if comp_hits else "")
+        + ")"
+    )
+    tol_used = args.tol or max(15.0, 0.13 * area) if area else 0.0
 
     rcn_hits: list[dict[str, Any]] = []
     if rcn_future is not None:
@@ -3298,9 +3593,16 @@ def cmd_auto(args: argparse.Namespace) -> int:
         print(f"\nRCN area-matching sales near pin ({len(rcn_hits)}):")
         print_rcn(rcn_hits, 8)
 
+    web_queries = suggest_offplan_web_queries(info) if fp.get("is_offplan") else []
+    if web_queries:
+        print("\nOFF-PLAN / DEVELOPER ESTATE DETECTED — individual plots may not be subdivided in EGiB yet.")
+        print("Run these targeted web searches FIRST if the ortho sheet does not show the finished estate:")
+        for q in web_queries:
+            print(f"  search_web: {q}")
+
     sheet = None
     if matches and not args.no_ortho:
-        sheet = render_match_sheet(matches, out, top=args.top, size_px=420 if args.top > 6 else 460)
+        sheet = render_match_sheet(matches, out, top=args.top, size_px=380 if args.top > 9 else 420)
         print(f"\nOrtho sheet (top {min(args.top, len(matches))}, cyan=parcel, yellow=EGiB building, red=address): {sheet}")
 
     top = matches[0] if matches else None
@@ -3309,7 +3611,8 @@ def cmd_auto(args: argparse.Namespace) -> int:
         "url": args.url, "title": info.get("title"), "plot_area_m2": area, "usable_m2": usable,
         "pin": [lat, lon], "pins": pins, "fingerprint": fp, "prior_antigravity": info.get("prior_antigravity"),
         "existing_exact_pin": info.get("existing_exact_pin"), "stage": stage, "tol": tol_used,
-        "n_candidates": len(matches), "score_margin_top1_top2": round(margin, 2),
+        "n_candidates": len(matches), "composite_hits": comp_hits, "score_margin_top1_top2": round(margin, 2),
+        "suggested_web_queries": web_queries,
         "top": [{k: m.get(k) for k in ("id_dzialki", "area_m2", "score", "why", "addrs", "lat", "lon", "dist_m", "buildings")}
                 for m in matches[: args.top]],
         "rcn_matches": rcn_hits[:15],
@@ -3489,12 +3792,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--lon", type=float)
     p_auto.add_argument("--district", help="Warsaw district override")
     p_auto.add_argument("--radius-m", type=float, default=3000.0, help="Area-search radius around the pin")
-    p_auto.add_argument("--local-m", type=float, default=220.0,
+    p_auto.add_argument("--local-m", type=float, default=260.0,
                         help="Always consider every parcel within this box around each distinct pin")
-    p_auto.add_argument("--local-cap", type=int, default=60)
-    p_auto.add_argument("--max-candidates", type=int, default=110)
+    p_auto.add_argument("--local-cap", type=int, default=75)
+    p_auto.add_argument("--max-candidates", type=int, default=185)
     p_auto.add_argument("--max-photos", type=int, default=30)
-    p_auto.add_argument("--top", type=int, default=9, help="Candidates on the ortho sheet (default 9 = 3x3)")
+    p_auto.add_argument("--top", type=int, default=12, help="Candidates on the ortho sheet (default 12 = 4x3)")
     p_auto.add_argument("--print-top", type=int, default=15)
     p_auto.add_argument("--rcn-radius-m", type=float, default=500.0)
     p_auto.add_argument("--no-rcn", action="store_true")

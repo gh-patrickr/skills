@@ -434,6 +434,51 @@ class TestFastPathHelpers(unittest.TestCase):
                  "buildings": [{"rodzaj": "m", "floors": 2, "area": 110.0, "attached": 0, "share": 1.0}]}
         ranked = fp.rank_matches([shed, house], target_area=283.0, tol=10.0, usable_m2=200.0, fingerprint={"property_type": "unknown"})
         self.assertEqual(ranked[0]["id_dzialki"], "H")
+    def test_plot_area_typo_repaired_from_description(self) -> None:
+        page = ("<title>Dom 200 m2</title>plot 41900 m² "
+                "Opis (Polish original) działka: 419 m², dom w zabudowie bliźniaczej. English translation")
+        info = fp.parse_listing_html(page)
+        self.assertEqual(info["plot_area_m2"], 419.0)
+        self.assertEqual(info["plot_typo_repaired"], (41900.0, 419.0))
+
+    def test_composite_adjacent_parcels_detected_and_scored(self) -> None:
+        g1 = {"type": "Polygon", "coordinates": _sq(0.0, 0.0, 20.0, 16.5)}   # 330 m2
+        g2 = {"type": "Polygon", "coordinates": _sq(20.0, 0.0, 12.1, 20.0)}  # 242 m2 -> sum 572 m2
+        pool = {
+            "146505_8.0409.16": [{"properties": {"ID_DZIALKI": "146505_8.0409.16"}, "geometry": g1}, {"local"}],
+            "146505_8.0409.15": [{"properties": {"ID_DZIALKI": "146505_8.0409.15"}, "geometry": g2}, {"local"}],
+        }
+        matches = [{
+            "id_dzialki": "146505_8.0409.16", "area_m2": 330.0, "dist_m": 200.0, "addrs": [],
+            "sources": ["local"], "parcel_geom": g1,
+            "buildings": [{"rodzaj": "m", "floors": 3, "area": 100.0, "attached": 1, "share": 1.0}],
+        }]
+        hits = fp.detect_composite_parcels(matches, pool, target_area=572.0, in_warsaw=False)
+        self.assertEqual(hits, 1)
+        self.assertAlmostEqual(matches[0]["composite_sum"], 572.0, places=1)
+        sc, why = fp.score_candidate(matches[0], target_area=572.0, tol=20.0, usable_m2=250.0, fingerprint={"property_type": "semi-detached", "storeys_est": 3})
+        self.assertTrue(any("composite" in w for w in why))
+        self.assertGreater(sc, 7.0)
+
+    def test_suburb_and_offplan_detection(self) -> None:
+        txt = 'Inwestycja "Riverside" w Kępa Oborska, gm. Konstancin-Jeziorna, stan deweloperski, 253,12 m².'
+        f = fp.extract_listing_fingerprint(txt)
+        self.assertEqual(f["suburb_commune"], "konstancin")
+        self.assertTrue(f["is_offplan"])
+        self.assertIn("253,12", f["usable_2dec"])
+        qs = fp.suggest_offplan_web_queries({"fingerprint": f, "usable_area_m2": 253.12})
+        self.assertTrue(len(qs) >= 1 and "253,12" in " ".join(qs))
+    def test_attached_ignores_garage_and_underground_storey_ignored(self) -> None:
+        parcel = [_sq(0.0, 0.0, 30.0, 30.0)]
+        house = {"type": "Feature", "properties": {"ID_BUDYNKU": "H1", "RODZAJ": "m", "KONDYGNACJE_NADZIEMNE": 2},
+                 "geometry": {"type": "Polygon", "coordinates": _sq(5.0, 5.0, 12.0, 10.0)}}
+        garage = {"type": "Feature", "properties": {"ID_BUDYNKU": "G1", "RODZAJ": "t", "KONDYGNACJE_NADZIEMNE": 1},
+                  "geometry": {"type": "Polygon", "coordinates": _sq(17.1, 5.0, 6.0, 8.0)}}
+        blds = fp.summarize_buildings(parcel, [house, garage])
+        h = [b for b in blds if b["id"] == "H1"][0]
+        self.assertEqual(h["attached"], 0)
+        f = fp.extract_listing_fingerprint("Dom posiada 1 kondygnację podziemną oraz parter i piętro.")
+        self.assertEqual(f["storeys_est"], 2)
 
 
 if __name__ == "__main__":

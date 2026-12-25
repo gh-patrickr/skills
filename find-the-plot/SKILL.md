@@ -20,9 +20,9 @@ An analysis of ~700 BACKEND runs showed most tokens went into things a script do
 1. **Use the subcommands below. Do not write inline Python against `find_plot` internals.** Agents in past runs guessed function names (`wgs84_to_epsg2178`, `wfs_get`, `poly_area`) and wrong `fetch_orthophoto` signatures hundreds of times. If you really need the Python API, run `find_plot.py api` first. Python in the BACKEND is 3.11: **no backslashes inside f-string `{…}` expressions** (227 past failures).
 2. **Read sheets, not single images.** `auto` writes ONE photo contact sheet and ONE ortho sheet of the top candidates. Read those first. After that, open at most 2–3 single photos or floor plans at `MediaResolution: medium`. Do not re-read an image you already viewed.
 3. **Don't read `listing.json`.** `auto` / `inspect-url` already print the fingerprint, description, grouped offers, saved pin and any **prior Antigravity result**.
-4. **`search_web` is a last resort.** Use it at most 3 times, and only after the EGiB ladder below found nothing. Past runs averaged ~7 searches per session, mostly guessing house numbers.
-5. **Escalate with scripts, not reasoning loops:** `around`, `street`, `buildings`, `rcn` replace the hand-written BBOX / address / RCN / roof-sweep scripts that past sessions kept rewriting.
-6. If you still have no candidate after about 25 turns, stop. Report the best runner-ups with medium confidence. Most of the token cost came from sessions that ran past 30 turns.
+4. **`search_web` smartly, not as brute-force house-number guessing.** For finished homes, exhaust `auto` + page 2 + the scripted EGiB ladder first, then use focused `search_web` queries (exact unique room sizes, broker name, distinctive phrases) if EGiB alone didn't isolate it. **Exception — off-plan / developer estates:** when `auto` prints `OFF-PLAN / DEVELOPER ESTATE DETECTED`, run its suggested 2–3 `search_web` queries **immediately** to get the project site & unit roster instead of wasting turns on unsubdivided single-plot queries.
+5. **Escalate with scripts, not reasoning loops:** `ortho --offset 12`, `around`, `street`, `buildings`, `rcn` replace the hand-written BBOX / address / RCN / roof-sweep scripts that past sessions kept rewriting.
+6. **Never sacrifice accuracy to save turns.** Follow concrete leads through the escalation ladder (most solved listings finish in 5–15 turns with `auto`, and hard composite/off-plan ones in 12–25 turns). Only stop without updating once all applicable escalation paths are exhausted (typically ~35–40 turns with no remaining concrete leads) and report the best runner-ups honestly.
 
 ## Fast path (most listings: 6–10 turns)
 
@@ -34,14 +34,14 @@ Use a scratch dir under the conversation (`<brain>/<conversation-id>/scratch/fin
 python3 "<skill-dir>/scripts/find_plot.py" auto "<LISTING_URL>" --out "<SCRATCH_DIR>"
 ```
 
-`auto` runs these steps deterministically (~20–30 s median via OR-batched Warsaw WFS):
-- Fetches the listing and all grouped duplicate offers on the same host in parallel. Downloads photos in parallel (floor plans saved as `floorplan_NN.jpg`) and builds `photos_contact_sheet.svg.png`.
-- Fingerprints the description: `property_type` (detached / semi-detached / terraced), `storeys_est` + `has_attic` + `is_offplan`, `year_built`, features (pool, roof terrace, PV, garage…), cleaned street mentions (with Polish declension handling), estate names, Warsaw district or neighbourhood, and rental flag.
-- Collects **all distinct pins** across the primary listing and grouped duplicate offers (which often carry a street-level pin when the primary has a district centroid), picks Warsaw BGiK vs nationwide GUGiK via ULDK, and merges 6 fast candidate sources in parallel: tight plot area (±1.5%), wide area (±8%), 2× area (undivided semi-detached twin parcels), every parcel within 220 m of each distinct pin, tight district match, and parcels along any mentioned Warsaw street.
-- Enriches up to ~180 tiered candidates in ~3–5 s via OR-batched BBOX WFS queries: buildings (floors, footprint, **attached neighbours**, and `share` on parcel when EGiB records both twin halves as one building), EMUiA addresses, and keeps empty-building parcels near pins / exact areas for off-plan homes.
-- **Scores** candidates on area fit (including undivided 2× twin parcels & 2× twin footprints), storeys (attic-aware), footprint ≈ usable/storeys (penalizing tiny sheds < 25 m²), detached/semi/terraced vs attached/twin, street-name match, minimum distance to any grouped pin, RCN usable-area match, and any prior Antigravity result.
+`auto` runs these steps deterministically (~30–45 s via OR-batched Warsaw WFS):
+- Fetches the listing and all grouped duplicate offers on the same host in parallel (repairing obvious portal plot-area typos like `41900` vs `419 m²` from the Polish description). Downloads photos in parallel (floor plans saved as `floorplan_NN.jpg`) and builds `photos_contact_sheet.svg.png`.
+- Fingerprints the description: `property_type` (detached / semi-detached / terraced), `storeys_est` + `has_attic` + `is_offplan` + `usable_2dec`, `year_built`, features (pool, roof terrace, PV, garage…), cleaned street mentions (with Polish declension handling), estate names, Warsaw district / neighbourhood / suburb commune, and rental flag.
+- Collects **all distinct pins** across the primary listing and grouped duplicate offers (switching to nationwide GUGiK if any pin or the title names a Warsaw suburb), and merges **7 fast candidate sources** in parallel: tight plot area (±2.5%), wide area (±13%), 2× area (undivided semi-detached twin parcels), **building-footprint matches (`usable / storeys`, 0.55–1.70× within 1 km)**, every parcel within 260 m of each distinct pin, tight district match, and parcels along any mentioned Warsaw street.
+- Enriches up to ~260–400 tiered candidates via OR-batched BBOX WFS queries: buildings (floors, footprint, **residential-only attached neighbours**, and `share` on parcel when EGiB records both twin halves as one building), EMUiA addresses, **adjacent composite-parcel `A+B` & consecutive-split sums**, and retains empty-building parcels near pins / exact areas for off-plan homes.
+- **Scores** candidates on area fit (including composite `A+B` sums, undivided 2× twin parcels & 2× twin footprints, and off-plan parent parcels), storeys (attic-aware), footprint ≈ usable/storeys (penalizing tiny sheds < 25 m²), detached/semi/terraced vs attached/twin, street-name match, minimum distance to any grouped pin, RCN usable-area match, and any prior Antigravity result.
 - Queries GUGiK RCN in parallel within 500 m for notarised sales whose plot or usable area matches the listing.
-- Renders `ortho_sheet.svg.png`: the **top 9 candidates (3×3 grid)** in ONE image (cyan = parcel, yellow dashed = EGiB building, red = address numbers). Writes `summary.json`, `matches.json`, and `candidates_grid.svg.png`.
+- Renders `ortho_sheet.svg.png`: the **top 12 candidates (4×3 grid)** in ONE image (cyan = parcel, yellow dashed = EGiB building, red = address numbers). Writes `summary.json`, `matches.json`, and `candidates_grid.svg.png`. When `is_offplan` is detected, prints ready-to-run `search_web` queries for the developer project.
 
 If the output shows **PRIOR RESULT** (an earlier Antigravity comment), check that parcel first. If the photos agree, re-confirm and save. Don't search from scratch. Use `--blind` to deliberately ignore saved pins and prior results.
 
@@ -83,7 +83,7 @@ Go in this order. Each step is one command with compact table output:
 
 | Situation | Command |
 | --- | --- |
-| Match not in first 9 tiles (often in ranks 10–27) | `ortho --from-matches <dir>/matches.json --offset 9 --top 9 --out <dir>/ortho_p2` (one image read for ranks 10–18; `--offset 18` for 19–27) |
+| Match not in first 12 tiles (ranks 13–36 already in `matches.json`) | `ortho --from-matches <dir>/matches.json --offset 12 --top 12 --out <dir>/ortho_p2` (one image read for ranks 13–24; `--offset 24` for 25–36) |
 | Area probably mistyped / rounded | `auto <URL> --out <dir> --tol 40` (or `--area <alt>`, e.g. the land-register figure) |
 | Border house / wrong district pin | `auto <URL> --out <dir> --radius-m 4000`, or `--district <name>`, or `--lat/--lon <better pin from a grouped offer>` |
 | Street known from text, number unknown | `street --name Syta [--area 273 --tol 10] --pin-lat .. --pin-lon .. --as-matches --out <dir>` then `ortho --from-matches <dir>/matches.json --out <dir>/ortho` |
@@ -91,7 +91,7 @@ Go in this order. Each step is one command with compact table output:
 | No plot area (rentals, flats-in-house) or EGiB area unusable | `buildings --lat .. --lon .. --radius-m 1500 --footprint 80:140 --floors 2 --type semi-detached --out <dir>` → one `buildings_sheet` image with numbered tiles |
 | Sales history / leads | `rcn --lat .. --lon .. --radius-m 500 --plot-area 273 --usable 196` |
 | Composite plots ("456 m² + 400 m²") | `parcel-info` lists touching neighbours with areas. Check the sum and flag lease (`dzierżawa`) caveats |
-| Off-plan developer estate (renders, "stan deweloperski", future handover) | Plots are usually not subdivided yet. Use ≤ 3 web searches for the project name, read the developer's unit roster, then `around` at the site to find the parent parcel and `rcn` for the bulk land purchase |
+| Off-plan developer estate (renders, "stan deweloperski", future handover) | Plots are usually not subdivided yet. Run the `suggested_web_queries` printed by `auto` immediately (developer site + `dane.gov.pl` price register) to find the project name, unit roster & coordinates, then `around` at the site to confirm the parent parcel and `rcn` for the bulk land purchase |
 
 ## Known errors & gotchas (already handled by the scripts)
 
