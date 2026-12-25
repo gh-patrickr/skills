@@ -102,3 +102,16 @@ All services below are official, free, public Polish geospatial endpoints operat
   - `ms:dzialki` — land/parcel sales
   - `ms:powiaty` — county coverage
 - Useful as a supplementary check on a confirmed parcel (`--check-rcn` in `find_plot.py ortho`), though only properties with recorded notarised sales appear in RCN.
+- **Useful fields (verified 2026-12):** `DOK_DATA`, `TRAN_CENA_BRUTTO`, `TRAN_RODZAJ_RYNKU` (`rynekPierwotny`/`rynekWtorny`), `NIER_RODZAJ`, and per layer `DZI_ID_DZIALKI` + `DZI_POW_EWID` (m²) + `DZI_ADRES`, `BUD_ID_BUDYNKU` + `BUD_POW_UZYT` + `BUD_ADRES`, `LOK_POW_UZYT` + `LOK_LICZBA_IZB` + `LOK_ADRES`. Addresses look like `MSC:Warszawa;UL:ulica Syta;NR_PORZ:181`. Geometry `GEOMETRIA` posList is in **N E** order.
+- Matching a listing's plot area against `DZI_POW_EWID`, or its usable area against `BUD_POW_UZYT`/`LOK_POW_UZYT`, near the pin is a strong address lead. `find_plot.py rcn` and `auto` do this automatically.
+
+---
+
+## 7. GUGiK UUG Reverse Geocoder (nationwide addresses)
+
+- **Endpoint:** `https://services.gugik.gov.pl/uug/?request=GetAddressReverse&location=POINT(<lon> <lat>)&srid=4326`
+- Returns JSON `results["1"]` with `street` (`"ulica Syta"`), `number`, `code` (postcode), `city`, `distance` (m, search radius 100 m). Used by `parcel-info` / `update-dreamhome` outside Warsaw, or when no EMUiA point lies inside the parcel.
+
+## 8. ULDK point → parcel / TERYT
+
+- `https://uldk.gugik.gov.pl/?request=GetParcelByXY&xy=<lon>,<lat>,4326&result=id` → `0\n<ID_DZIALKI>`. An ID starting with `1465` means Warsaw. `auto` uses this to choose Warsaw BGiK vs nationwide GUGiK.

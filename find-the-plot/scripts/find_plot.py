@@ -10,8 +10,21 @@ Subcommands:
                area, cross-reference buildings & address points, and render a
                visual SVG (+PNG when a converter is installed) candidate grid.
   ortho        Download GUGiK High-Resolution aerial orthophotos for candidate
-               parcels, overlay official EGiB parcel/building boundaries and
-               EMUiA address numbers, and optionally query GUGiK RCN sales.
+               parcels (or a free --lat/--lon area), overlay official EGiB
+               parcel/building boundaries and EMUiA address numbers, compose a
+               single labelled contact sheet, and optionally query GUGiK RCN.
+  auto         One-shot fast path: inspect-url + fingerprint + area search with
+               automatic tolerance/radius widening + scoring + RCN leads +
+               ortho sheet + summary.json/report.md.
+  parcel-info  Full dossier for one ID_DZIALKI (area, buildings, attached
+               neighbours, address, WGS84 point, RCN sales, ready update cmd).
+  around       Parcels + buildings + addresses around a WGS84 point (table/JSON).
+  street       Warsaw address points on a street with their parcels/buildings.
+  buildings    Building-first sweep (floors / footprint range) + ortho sheet.
+  rcn          GUGiK RCN notarised transactions near a point, with area matching.
+  update-dreamhome  POST a high-confidence exact pin + trace comment
+               (lat/lon/address/building are auto-resolved from --parcel-id).
+  api          Print the stable Python helper API (do not guess function names).
 """
 
 from __future__ import annotations
@@ -26,10 +39,13 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -338,10 +354,24 @@ def build_warsaw_parcel_cql(
     return " AND ".join(clauses)
 
 
-def http_get_bytes(url: str, timeout: int = 30) -> tuple[bytes, str]:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read(), resp.headers.get("Content-Type", "")
+def http_get_bytes(url: str, timeout: int = 30, retries: int = 3) -> tuple[bytes, str]:
+    """GET with retries/backoff for flaky GUGiK endpoints (HTTP 5xx incl. 559, timeouts)."""
+    last_exc: Exception | None = None
+    for attempt in range(max(1, retries)):
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read(), resp.headers.get("Content-Type", "")
+        except urllib.error.HTTPError as err:
+            last_exc = err
+            if err.code < 500:
+                raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as err:
+            last_exc = err
+        if attempt + 1 < retries:
+            time.sleep(1.5 * (attempt + 1) ** 2)
+    assert last_exc is not None
+    raise last_exc
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -508,7 +538,17 @@ def warsaw_wfs_query(
     cql_filter: str,
     srs_name: str = "EPSG:2178",
     count: int | None = None,
+    max_features: int | None = None,
+    **_ignored: Any,
 ) -> dict[str, Any]:
+    """Query Warsaw BGiK WFS; returns the GeoJSON FeatureCollection dict.
+
+    type_name: wfs:dzialki | wfs:budynki | wfs:punkty_adresowe (geometry column SHAPE).
+    """
+    if count is None and max_features is not None:
+        count = max_features
+    if not type_name.startswith("wfs:"):
+        type_name = "wfs:" + type_name
     params: dict[str, str] = {
         "service": "WFS",
         "version": "2.0.0",
@@ -598,6 +638,9 @@ def parse_listing_html(raw_html: str, page_url: str = "") -> dict[str, Any]:
     lat = lon = None
     m_lat = re.search(r"const\s+(?:exactLat|inferredLat)\s*=\s*(-?\d+\.\d+)", raw_html)
     m_lon = re.search(r"const\s+(?:exactLon|inferredLon)\s*=\s*(-?\d+\.\d+)", raw_html)
+    m_ilat = re.search(r"const\s+inferredLat\s*=\s*(-?\d+\.\d+)", raw_html)
+    m_ilon = re.search(r"const\s+inferredLon\s*=\s*(-?\d+\.\d+)", raw_html)
+    inferred = (float(m_ilat.group(1)), float(m_ilon.group(1))) if m_ilat and m_ilon else (None, None)
     if m_lat and m_lon:
         lat, lon = float(m_lat.group(1)), float(m_lon.group(1))
     else:
@@ -650,24 +693,38 @@ def parse_listing_html(raw_html: str, page_url: str = "") -> dict[str, Any]:
         if clean_href not in grouped_paths:
             grouped_paths.append(clean_href)
 
-    # Photo URLs
+    # Photo URLs (+ kind: DreamHome tags floor plans with alt="Floor plan N")
     photos: list[str] = []
-    for src in re.findall(r'<img[^>]+src="([^"]+)"', raw_html, re.I):
-        clean_src = html.unescape(src)
+    photo_kinds: list[str] = []
+    for tag in re.findall(r"<img\b[^>]*>", raw_html, re.I):
+        m_src = re.search(r'\ssrc="([^"]+)"', tag, re.I)
+        if not m_src:
+            continue
+        clean_src = html.unescape(m_src.group(1))
         if any(skip in clean_src.lower() for skip in ("favicon", "logo", "icon", ".svg")):
             continue
         if page_url:
             clean_src = urllib.parse.urljoin(page_url, clean_src)
-        if clean_src not in photos:
-            photos.append(clean_src)
+        if clean_src in photos:
+            continue
+        m_alt = re.search(r'\salt="([^"]*)"', tag, re.I)
+        alt = html.unescape(m_alt.group(1)).lower() if m_alt else ""
+        is_plan = any(k in alt for k in ("floor plan", "rzut", "plan"))
+        photos.append(clean_src)
+        photo_kinds.append("floorplan" if is_plan else "photo")
 
-    # Polish description snippet if present
+    # Polish description (full original section when DreamHome renders it)
     desc = ""
     idx = plain.find("Opis (Polish original)")
     if idx != -1:
-        desc = re.sub(r"\s+", " ", plain[idx : idx + 2500]).strip()
+        end = plain.find("English translation", idx)
+        chunk = plain[idx + len("Opis (Polish original)") : (end if end != -1 else idx + 6000)]
+        desc = re.sub(r"\s+", " ", chunk).strip()
     else:
-        desc = compact[:1500]
+        desc = compact[:3000]
+
+    existing_pin = extract_dreamhome_exact_pin(raw_html)
+    prior = extract_prior_antigravity_result(raw_html)
 
     return {
         "url": page_url,
@@ -676,20 +733,240 @@ def parse_listing_html(raw_html: str, page_url: str = "") -> dict[str, Any]:
         "usable_area_m2": usable_m2,
         "lat": lat,
         "lon": lon,
+        "inferred_lat": inferred[0],
+        "inferred_lon": inferred[1],
         "areas": areas,
         "streets": streets,
         "grouped_paths": grouped_paths,
         "photos": photos,
+        "photo_kinds": photo_kinds,
         "description_excerpt": desc[:1200],
+        "description": desc[:6000],
+        "existing_exact_pin": existing_pin,
+        "prior_antigravity": prior,
     }
 
 
-def render_svg_to_png(svg_path: Path) -> Path | None:
-    """Best-effort SVG -> PNG rasterization using macOS qlmanage or rsvg-convert."""
+def extract_prior_antigravity_result(raw_html: str) -> dict[str, Any] | None:
+    """Find an earlier 'Antigravity exact location verified' comment on a DreamHome page."""
+    text = html.unescape(re.sub(r"<[^>]+>", " ", raw_html))
+    m = re.search(
+        r"Antigravity exact location verified \(([\w\- ]+) confidence\):\s*([^\n]+?)\s+Parcel:\s*([0-9_./A-Za-z\-]+)"
+        r"(?:\s*\|\s*Building:\s*([0-9_./A-Za-z\-]+))?",
+        text,
+    )
+    if not m:
+        return None
+    conv = re.search(r"conversation://([0-9a-f\-]{36})", text[m.start() : m.start() + 3000])
+    return {
+        "confidence": m.group(1).strip(),
+        "address": re.sub(r"\s+", " ", m.group(2)).strip(),
+        "parcel_id": m.group(3),
+        "building_id": m.group(4),
+        "conversation": conv.group(1) if conv else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Listing fingerprint (deterministic text cues -> structured filters)
+# ---------------------------------------------------------------------------
+
+# Warsaw neighbourhoods / osiedla -> district key (WARSAW_DISTRICTS)
+WARSAW_NEIGHBOURHOODS: dict[str, str] = {
+    "zawady": "wilanow", "powsin": "wilanow", "powsinek": "wilanow", "kepa zawadowska": "wilanow",
+    "blonia wilanowskie": "wilanow", "stary wilanow": "wilanow", "wilanow krolewski": "wilanow",
+    "wilanow niski": "wilanow", "wilanow wysoki": "wilanow", "miasteczko wilanow": "wilanow",
+    "wolica": "wilanow",
+    "kabaty": "ursynow", "natolin": "ursynow", "pyry": "ursynow", "grabow": "ursynow",
+    "jeziorki": "ursynow", "dabrowka": "ursynow", "imielin": "ursynow", "stoklosy": "ursynow",
+    "skarpa powsinska": "ursynow", "wyczolki": "ursynow", "krasnowola": "ursynow", "moczydlo": "ursynow",
+    "wolka weglowa": "bielany",
+    "sadyba": "mokotow", "sluzew": "mokotow", "stegny": "mokotow", "siekierki": "mokotow",
+    "czerniakow": "mokotow", "sielce": "mokotow", "ksawerow": "mokotow", "wierzbno": "mokotow",
+    "sluzewiec": "mokotow", "augustowka": "mokotow", "krolikarnia": "mokotow",
+    "anin": "wawer", "miedzylesie": "wawer", "radosc": "wawer", "falenica": "wawer",
+    "marysin wawerski": "wawer", "miedzeszyn": "wawer", "sadul": "wawer", "zerzen": "wawer",
+    "aleksandrow": "wawer", "saska kepa": "praga-poludnie", "goclaw": "praga-poludnie", "grochow": "praga-poludnie",
+    "mlociny": "bielany", "wawrzyszew": "bielany", "chomiczowka": "bielany", "radiowo": "bielany",
+    "wrzeciono": "bielany", "marymont": "bielany",
+    "tarchomin": "bialoleka", "choszczowka": "bialoleka", "nowodwory": "bialoleka",
+    "grodzisk": "bialoleka", "henrykow": "bialoleka", "kobialka": "bialoleka",
+    "jelonki": "bemowo", "chrzanow": "bemowo", "boernerowo": "bemowo", "groty": "bemowo",
+    "stara milosna": "wesola", "grzybowa": "wesola",
+    "okecie": "wlochy", "salomea": "wlochy", "rakow": "wlochy", "opacz": "wlochy",
+    "skorosze": "ursus", "golabki": "ursus", "szamoty": "ursus", "niedzwiadek": "ursus",
+    "zacisze": "targowek", "brodno": "targowek", "elsnerow": "targowek",
+    "szczesliwice": "ochota", "rakowiec": "ochota", "sady zoliborskie": "zoliborz",
+}
+
+_FEATURE_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "pool": ("basen",),
+    "roof_terrace": ("taras na dachu", "taras dachowy"),
+    "solar": ("fotowolta", "panele sloneczne", "panele pv", " pv "),
+    "double_garage": ("garaz dwustanowiskowy", "garaz 2-stanowiskowy", "garaz na 2"),
+    "garage": ("garaz",),
+    "basement": ("piwnica", "podpiwniczen", "kondygnacja podziemna"),
+    "attic": ("poddasze",),
+    "flat_roof": ("plaski dach", "dach plaski", "stropodach"),
+    "gated_estate": ("osiedle zamkniete", "ogrodzonym osiedlu", "strzezone"),
+    "corner_plot": ("narozn",),
+    "forest": ("przy lesie", "las ", "lasu"),
+    "sauna": ("sauna",),
+}
+
+
+def extract_listing_fingerprint(text: str) -> dict[str, Any]:
+    """Derive structured search filters from listing title + description text (PL/EN)."""
+    norm = " " + normalize_ascii(text) + " "
+    ptype = "unknown"
+    if re.search(r"blizniak|blizniacz|semi-detached|polblizniak", norm):
+        ptype = "semi-detached"
+    elif re.search(r"szeregow|segment|terraced|townhouse|szeregowiec", norm):
+        ptype = "terraced"
+    elif re.search(r"wolnostoj|detached|wolno stoj", norm):
+        ptype = "detached"
+
+    storeys: int | None = None
+    if re.search(r"parterow|dom parterowy|jednokondygnac|bungalow", norm):
+        storeys = 1
+    levels = 0
+    if re.search(r"\bparter\b|ground floor", norm):
+        levels = 1
+    if re.search(r"\bi pietr|\bpietro\b|pierwsze pietro|first floor|1st floor|\bpietrze\b", norm):
+        levels = max(levels, 2)
+    if re.search(r"\bii pietr|drugie pietro|second floor|2nd floor", norm):
+        levels = max(levels, 3)
+    if "poddasze" in norm and levels in (0, 1):
+        levels = 2
+    m_kond = re.search(r"(\d)\s*(?:kondygnac|pietrow|poziom)", norm)
+    if storeys is None and m_kond:
+        storeys = int(m_kond.group(1))
+    if storeys is None and levels:
+        storeys = levels
+
+    year = None
+    m_year = re.search(r"(?:rok budowy|wybudowan\w*|zrealizowan\w*|built)\D{0,25}((?:19|20)\d{2})", norm)
+    if m_year:
+        year = int(m_year.group(1))
+
+    feats = [k for k, kws in _FEATURE_KEYWORDS.items() if any(kw in norm for kw in kws)]
+    if "double_garage" in feats and "garage" in feats:
+        feats.remove("garage")
+
+    streets: list[str] = []
+    for m in re.finditer(r"\b(?:ul\.|ulicy|ulica|ul)\s+([A-ZŁŚŻŹĆŃÓĘĄ][\wąćęłńóśźżĄĆĘŁŃÓŚŹŻ\-]+(?:\s+[A-ZŁŚŻŹĆŃÓĘĄ][\wąćęłńóśźż\-]+)?)", text):
+        s = m.group(1).strip()
+        if s not in streets:
+            streets.append(s)
+    estates = []
+    for m in re.finditer(r"[Oo]siedl\w*\s+[\"„“]([^\"”“]{3,40})[\"”“]", text):
+        if m.group(1) not in estates:
+            estates.append(m.group(1))
+
+    district = None
+    for key, (_teryt, _name) in WARSAW_DISTRICTS.items():
+        if re.search(r"\b" + re.escape(key.replace("-", " ")) + r"\b", norm.replace("-", " ")):
+            district = key
+            break
+    neighbourhood = None
+    for key, dist in WARSAW_NEIGHBOURHOODS.items():
+        if re.search(r"\b" + re.escape(key) + r"\b", norm):
+            neighbourhood = key
+            district = district or dist
+            break
+
+    return {
+        "property_type": ptype,
+        "storeys_est": storeys,
+        "year_built": year,
+        "features": feats,
+        "street_mentions": streets[:8],
+        "estate_names": estates[:4],
+        "warsaw_district": district,
+        "neighbourhood": neighbourhood,
+        "is_rental": bool(re.search(r"wynaj|for rent|najem|rent\b", norm)),
+    }
+
+
+def _image_mime(data: bytes) -> str | None:
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def build_contact_sheet(
+    image_paths: list[Path], out_svg: Path, cols: int = 6, tile: int = 260, title: str = ""
+) -> Path | None:
+    """Compose many photos into ONE labelled PNG so the agent reads 1 image instead of N.
+
+    Only JPEG/PNG are embedded (rsvg-convert in the BACKEND has no WebP loader); others are
+    listed in the footer. Returns the PNG path (or SVG path when no rasterizer exists).
+    """
+    items: list[tuple[str, str, str]] = []
+    skipped: list[str] = []
+    for p in image_paths:
+        try:
+            data = p.read_bytes()
+        except OSError:
+            continue
+        mime = _image_mime(data)
+        if mime not in ("image/jpeg", "image/png"):
+            skipped.append(p.name)
+            continue
+        items.append((p.stem, mime, base64.b64encode(data).decode("ascii")))
+    if not items:
+        return None
+    cols = max(1, min(cols, len(items)))
+    rows = math.ceil(len(items) / cols)
+    th = int(tile * 0.75)
+    head = 28 if title else 0
+    foot = 22 if skipped else 0
+    w, h = cols * tile, rows * (th + 18) + head + foot
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+        f'width="{w}" height="{h}" viewBox="0 0 {w} {h}">',
+        f'<rect width="{w}" height="{h}" fill="#111"/>',
+    ]
+    if title:
+        parts.append(
+            f'<text x="8" y="20" fill="#fff" font-family="sans-serif" font-size="16" '
+            f'font-weight="bold">{html.escape(title)}</text>'
+        )
+    for i, (stem, mime, b64) in enumerate(items):
+        r, c = divmod(i, cols)
+        x, y = c * tile, head + r * (th + 18)
+        uri = f"data:{mime};base64,{b64}"
+        parts.append(
+            f'<image x="{x+2}" y="{y+16}" width="{tile-4}" height="{th}" '
+            f'preserveAspectRatio="xMidYMid meet" href="{uri}" xlink:href="{uri}"/>'
+        )
+        color = "#facc15" if stem.startswith("floorplan") else "#fff"
+        parts.append(
+            f'<text x="{x+4}" y="{y+13}" fill="{color}" font-family="sans-serif" '
+            f'font-size="13" font-weight="bold">{html.escape(stem)}</text>'
+        )
+    if skipped:
+        parts.append(
+            f'<text x="8" y="{h-6}" fill="#aaa" font-family="sans-serif" font-size="12">'
+            f'not embedded (read individually): {html.escape(", ".join(skipped)[:180])}</text>'
+        )
+    parts.append("</svg>")
+    out_svg.write_text("\n".join(parts), encoding="utf-8")
+    png = render_svg_to_png(out_svg, width=min(w, 1800))
+    return png or out_svg
+
+
+def render_svg_to_png(svg_path: Path | str, width: int = 1400) -> Path | None:
+    """Best-effort SVG -> PNG rasterization using rsvg-convert or macOS qlmanage."""
+    svg_path = Path(svg_path)
     if shutil.which("rsvg-convert"):
         out_png = svg_path.with_suffix(".svg.png")
         res = subprocess.run(
-            ["rsvg-convert", "-w", "1400", "-o", str(out_png), str(svg_path)],
+            ["rsvg-convert", "-w", str(int(width)), "-o", str(out_png), str(svg_path)],
             capture_output=True,
             check=False,
         )
@@ -773,89 +1050,26 @@ def build_candidates_grid_svg(matches: list[dict[str, Any]], cols: int = 6) -> s
     return "\n".join(parts)
 
 
-def build_ortho_overlay_svg(
-    jpeg_bytes: bytes,
-    cx: float,
-    cy: float,
-    half_span: float,
-    size_px: int,
-    target_pid: str,
-    nearby_parcels: list[dict[str, Any]],
-    target_buildings: list[dict[str, Any]],
-    nearby_addresses: list[dict[str, Any]],
-) -> str:
-    """Build an SVG overlaying EGiB parcels, target buildings, and addresses on an orthophoto."""
-    b64 = base64.b64encode(jpeg_bytes).decode("ascii")
-
-    def tx(x: float, y: float) -> tuple[float, float]:
-        px = (x - (cx - half_span)) / (2.0 * half_span) * float(size_px)
-        py = ((cy + half_span) - y) / (2.0 * half_span) * float(size_px)
-        return px, py
-
-    parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
-        f'width="{size_px}" height="{size_px}" viewBox="0 0 {size_px} {size_px}">',
-        f'<image href="data:image/jpeg;base64,{b64}" xlink:href="data:image/jpeg;base64,{b64}" '
-        f'x="0" y="0" width="{size_px}" height="{size_px}"/>',
-    ]
-    for pf in nearby_parcels:
-        is_target = pf.get("properties", {}).get("ID_DZIALKI") == target_pid
-        for poly in geometry_to_multipolygon(pf["geometry"]):
-            pts = " ".join(f"{tx(q[0], q[1])[0]:.1f},{tx(q[0], q[1])[1]:.1f}" for q in poly[0])
-            if is_target:
-                parts.append(
-                    f'<polygon points="{pts}" fill="none" stroke="#00e5ff" stroke-width="3"/>'
-                )
-            else:
-                parts.append(
-                    f'<polygon points="{pts}" fill="none" stroke="rgba(255,255,255,0.45)" stroke-width="1"/>'
-                )
-    for bf in target_buildings:
-        for poly in geometry_to_multipolygon(bf["geometry"]):
-            pts = " ".join(f"{tx(q[0], q[1])[0]:.1f},{tx(q[0], q[1])[1]:.1f}" for q in poly[0])
-            parts.append(
-                f'<polygon points="{pts}" fill="none" stroke="#facc15" '
-                f'stroke-width="2.2" stroke-dasharray="6 3"/>'
-            )
-    for af in nearby_addresses:
-        coords = af.get("geometry", {}).get("coordinates", [])
-        if len(coords) < 2:
-            continue
-        ax, ay = tx(coords[0], coords[1])
-        num = html.escape(str(af.get("properties", {}).get("NUMER_PORZADKOWY", "") or ""))
-        parts.append(
-            f'<circle cx="{ax:.1f}" cy="{ay:.1f}" r="5" fill="#ef4444" stroke="#fff" stroke-width="1.5"/>'
-        )
-        if num:
-            parts.append(
-                f'<text x="{ax+8:.1f}" y="{ay+4:.1f}" fill="#fff" stroke="#000" '
-                f'stroke-width="2.5" paint-order="stroke" font-family="sans-serif" '
-                f'font-size="13" font-weight="bold">{num}</text>'
-            )
-    parts.append("</svg>")
-    return "\n".join(parts)
-
-
-def cmd_inspect_url(args: argparse.Namespace) -> int:
-    out_dir = Path(args.out)
+def inspect_listing(url: str, out_dir: Path, max_photos: int = 30, photos: bool = True) -> dict[str, Any]:
+    """Fetch listing + grouped offers, download photos, fingerprint, build a contact sheet."""
     photos_dir = out_dir / "photos"
     photos_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_bytes, _ = http_get_bytes(args.url, timeout=25)
+    raw_bytes, _ = http_get_bytes(url, timeout=25)
     raw_html = raw_bytes.decode("utf-8", errors="replace")
-    info = parse_listing_html(raw_html, page_url=args.url)
+    info = parse_listing_html(raw_html, page_url=url)
 
     # Follow grouped offers on the same host (e.g. DreamHome cross-portal duplicates)
-    parsed_main = urllib.parse.urlparse(args.url)
+    parsed_main = urllib.parse.urlparse(url)
     grouped_details: list[dict[str, Any]] = []
     for gpath in info["grouped_paths"]:
-        gurl = urllib.parse.urljoin(args.url, gpath)
+        gurl = urllib.parse.urljoin(url, gpath)
         if urllib.parse.urlparse(gurl).netloc != parsed_main.netloc:
             continue
         if urllib.parse.urlparse(gurl).path == parsed_main.path:
             continue
         try:
-            gbytes, _ = http_get_bytes(gurl, timeout=15)
+            gbytes, _ = http_get_bytes(gurl, timeout=15, retries=1)
             ginfo = parse_listing_html(gbytes.decode("utf-8", errors="replace"), page_url=gurl)
             grouped_details.append(
                 {
@@ -866,263 +1080,610 @@ def cmd_inspect_url(args: argparse.Namespace) -> int:
                     "areas": ginfo["areas"],
                     "streets": ginfo["streets"],
                     "plot_area_m2": ginfo["plot_area_m2"],
+                    "description_excerpt": ginfo["description_excerpt"][:600],
                 }
             )
         except Exception as exc:
             grouped_details.append({"url": gurl, "error": str(exc)})
     info["grouped_offers"] = grouped_details
 
+    fp_text = " ".join(
+        [info["title"], info.get("description", "")]
+        + [g.get("title", "") + " " + g.get("description_excerpt", "") for g in grouped_details]
+    )
+    info["fingerprint"] = extract_listing_fingerprint(fp_text)
+    # Prefer streets/areas DreamHome already extracted (skip template junk like 'name')
+    for s in info.get("streets") or []:
+        if s and s[:1].isupper() and len(s) >= 3 and s not in info["fingerprint"]["street_mentions"]:
+            info["fingerprint"]["street_mentions"].append(s)
+
     downloaded: list[str] = []
-    if not args.no_photos:
-        for idx, purl in enumerate(info["photos"][: args.max_photos], start=1):
-            dst = photos_dir / f"photo_{idx:02d}.jpg"
+    if photos:
+        kinds = info.get("photo_kinds") or ["photo"] * len(info["photos"])
+        n_plan = n_photo = 0
+        for purl, kind in list(zip(info["photos"], kinds))[:max_photos]:
+            if kind == "floorplan":
+                n_plan += 1
+                dst = photos_dir / f"floorplan_{n_plan:02d}.jpg"
+            else:
+                n_photo += 1
+                dst = photos_dir / f"photo_{n_photo:02d}.jpg"
             try:
-                pbytes, _ = http_get_bytes(purl, timeout=15)
+                pbytes, _ = http_get_bytes(purl, timeout=15, retries=2)
+                if _image_mime(pbytes) == "image/webp":
+                    dst = dst.with_suffix(".webp")
                 dst.write_bytes(pbytes)
                 downloaded.append(str(dst))
             except Exception:
                 continue
     info["downloaded_photos"] = downloaded
-
-    listing_json = out_dir / "listing.json"
-    listing_json.write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    print(f"Title:      {info['title']}")
-    print(f"Plot area:  {info['plot_area_m2']} m2 | Usable: {info['usable_area_m2']} m2")
-    print(f"Pin coords: {info['lat']}, {info['lon']}")
-    print(f"Areas:      {info['areas']} | Streets: {info['streets']}")
-    for gd in grouped_details:
-        print(
-            f"  Grouped:  {gd.get('url')} | coords=({gd.get('lat')},{gd.get('lon')}) "
-            f"| areas={gd.get('areas')} | streets={gd.get('streets')}"
+    sheet = None
+    if downloaded:
+        ordered = sorted(
+            (Path(p) for p in downloaded), key=lambda p: (not p.stem.startswith("floorplan"), p.stem)
         )
-    print(f"Photos:     {len(downloaded)} downloaded to {photos_dir}")
-    print(f"Saved:      {listing_json}")
+        sheet = build_contact_sheet(ordered, out_dir / "photos_contact_sheet.svg", title=info["title"][:110])
+    info["contact_sheet"] = str(sheet) if sheet else None
+
+    (out_dir / "listing.json").write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8")
+    return info
+
+
+def print_listing_summary(info: dict[str, Any], out_dir: Path) -> None:
+    fp = info.get("fingerprint", {})
+    print(f"Title:       {info['title']}")
+    print(f"Plot area:   {info['plot_area_m2']} m2 | Usable: {info['usable_area_m2']} m2")
+    print(f"Pin coords:  {info['lat']}, {info['lon']}")
+    print(
+        f"Fingerprint: type={fp.get('property_type')} storeys~{fp.get('storeys_est')} "
+        f"year={fp.get('year_built')} rental={fp.get('is_rental')} features={fp.get('features')}"
+    )
+    print(
+        f"Location:    district={fp.get('warsaw_district')} neighbourhood={fp.get('neighbourhood')} "
+        f"streets={fp.get('street_mentions')} estates={fp.get('estate_names')} areas={info.get('areas')}"
+    )
+    pin = info.get("existing_exact_pin") or {}
+    if pin.get("lat") is not None:
+        print(f"Exact pin:   already saved {pin.get('lat')}, {pin.get('lon')}")
+    prior = info.get("prior_antigravity")
+    if prior:
+        print(
+            f"PRIOR RESULT: Antigravity ({prior['confidence']}) -> {prior['address']} | parcel "
+            f"{prior['parcel_id']} | building {prior.get('building_id')} | conv {prior.get('conversation')}"
+        )
+    for gd in info.get("grouped_offers", []):
+        print(
+            f"  Grouped:   {gd.get('url')} | pin=({gd.get('lat')},{gd.get('lon')}) "
+            f"| plot={gd.get('plot_area_m2')} | streets={gd.get('streets')}"
+        )
+    plans = [p for p in info.get("downloaded_photos", []) if "floorplan_" in p]
+    print(f"Photos:      {len(info.get('downloaded_photos', []))} downloaded ({len(plans)} floor plans) to {out_dir / 'photos'}")
+    if info.get("contact_sheet"):
+        print(f"Contact sheet (read this ONE image first): {info['contact_sheet']}")
+    print(f"Description: {info.get('description', '')[:700]}")
+    print(f"Saved:       {out_dir / 'listing.json'}")
+
+
+def cmd_inspect_url(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out)
+    info = inspect_listing(args.url, out_dir, max_photos=args.max_photos, photos=not args.no_photos)
+    print_listing_summary(info, out_dir)
     return 0
+
+
+def _seg_dist(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    L2 = dx * dx + dy * dy
+    if L2 <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / L2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def polygons_touch(mp_a: list[Any], mp_b: list[Any], tol_m: float = 0.6) -> bool:
+    """True when two (Multi)Polygon outer rings share a wall (vertex within tol of an edge)."""
+    ax0, ay0, ax1, ay1 = coords_bbox(mp_a)
+    bx0, by0, bx1, by1 = coords_bbox(mp_b)
+    if ax0 - tol_m > bx1 or bx0 - tol_m > ax1 or ay0 - tol_m > by1 or by0 - tol_m > ay1:
+        return False
+    hits = 0
+    for src, dst in ((mp_a, mp_b), (mp_b, mp_a)):
+        for poly in dst:
+            ring = poly[0]
+            for spoly in src:
+                for px, py in (q[:2] for q in spoly[0]):
+                    for i in range(len(ring) - 1):
+                        if _seg_dist(px, py, ring[i][0], ring[i][1], ring[i + 1][0], ring[i + 1][1]) <= tol_m:
+                            hits += 1
+                            break
+                    if hits >= 2:
+                        return True
+    return False
+
+
+def polygon_centroid(ring: list[list[float]]) -> tuple[float, float]:
+    """Area-weighted centroid of a ring (falls back to vertex mean for degenerate rings).
+
+    Coordinates are shifted to a local origin first: projected metric coordinates
+    (~7.5e6 m) would otherwise lose precision in the cross products.
+    """
+    if not ring:
+        return 0.0, 0.0
+    x0, y0 = ring[0][0], ring[0][1]
+    a = cx = cy = 0.0
+    n = len(ring)
+    for i in range(n - 1):
+        x1, y1 = ring[i][0] - x0, ring[i][1] - y0
+        x2, y2 = ring[i + 1][0] - x0, ring[i + 1][1] - y0
+        cr = x1 * y2 - x2 * y1
+        a += cr
+        cx += (x1 + x2) * cr
+        cy += (y1 + y2) * cr
+    if abs(a) < 1e-9:
+        return ring_centroid(ring)
+    return x0 + cx / (3.0 * a), y0 + cy / (3.0 * a)
+
+
+def inner_point(mp: list[Any]) -> tuple[float, float]:
+    """A point guaranteed (best effort) to lie inside the largest polygon."""
+    poly = max(mp, key=lambda p: ring_area(p[0]))
+    cx, cy = polygon_centroid(poly[0])
+    if point_in_multipolygon(cx, cy, [poly]):
+        return cx, cy
+    vx, vy = ring_centroid(poly[0])
+    if point_in_multipolygon(vx, vy, [poly]):
+        return vx, vy
+    x0, y0, x1, y1 = coords_bbox([poly])
+    for fy in (0.5, 0.35, 0.65, 0.2, 0.8):
+        y = y0 + (y1 - y0) * fy
+        xs = []
+        ring = poly[0]
+        for i in range(len(ring) - 1):
+            (xa, ya), (xb, yb) = ring[i][:2], ring[i + 1][:2]
+            if (ya > y) != (yb > y):
+                xs.append(xa + (y - ya) * (xb - xa) / (yb - ya))
+        xs.sort()
+        if len(xs) >= 2:
+            return (xs[0] + xs[1]) / 2.0, y
+    return cx, cy
+
+
+def _bbox_cql(col: str, x0: float, y0: float, x1: float, y1: float) -> str:
+    return f"BBOX({col},{x0:.2f},{y0:.2f},{x1:.2f},{y1:.2f},'EPSG:2178')"
+
+
+def fetch_buildings_bbox(nationwide: bool, x0: float, y0: float, x1: float, y1: float) -> list[dict[str, Any]]:
+    if nationwide:
+        return gugik_egib_wfs_tile("ms:budynki", (x0, y0, x1, y1))
+    return warsaw_wfs_query("wfs:budynki", _bbox_cql("GEOMETRY", x0, y0, x1, y1)).get("features", [])
+
+
+def fetch_parcels_bbox(nationwide: bool, x0: float, y0: float, x1: float, y1: float) -> list[dict[str, Any]]:
+    if nationwide:
+        return gugik_egib_wfs_tile("ms:dzialki", (x0, y0, x1, y1))
+    return warsaw_wfs_query("wfs:dzialki", _bbox_cql("GEOMETRY", x0, y0, x1, y1)).get("features", [])
+
+
+def fetch_addresses_bbox(nationwide: bool, x0: float, y0: float, x1: float, y1: float) -> list[dict[str, Any]]:
+    if nationwide:
+        return []
+    return warsaw_wfs_query("wfs:punkty_adresowe", _bbox_cql("SHAPE", x0, y0, x1, y1)).get("features", [])
+
+
+def _addr_label(props: dict[str, Any]) -> str:
+    street = (props.get("NAZWA_ULICY") or "").replace("ulica ", "ul. ").strip()
+    num = str(props.get("NUMER_PORZADKOWY") or "").strip()
+    return f"{street} {num}".strip()
+
+
+def overlap_stats(b_mp: list[Any], p_mp: list[Any], n: int = 9) -> tuple[float, tuple[float, float] | None]:
+    """(share of polygon b inside polygon p, mean point of that shared part) by grid sampling."""
+    x0, y0, x1, y1 = coords_bbox(b_mp)
+    inside_b = 0
+    both: list[tuple[float, float]] = []
+    for i in range(n):
+        for j in range(n):
+            x = x0 + (i + 0.5) * (x1 - x0) / n
+            y = y0 + (j + 0.5) * (y1 - y0) / n
+            if point_in_multipolygon(x, y, b_mp):
+                inside_b += 1
+                if point_in_multipolygon(x, y, p_mp):
+                    both.append((x, y))
+    if not inside_b:
+        return 0.0, None
+    mean = (sum(p[0] for p in both) / len(both), sum(p[1] for p in both) / len(both)) if both else None
+    return len(both) / inside_b, mean
+
+
+def overlap_fraction(b_mp: list[Any], p_mp: list[Any], n: int = 9) -> float:
+    """Approximate share of polygon b lying inside polygon p (grid sampling, stdlib only)."""
+    return overlap_stats(b_mp, p_mp, n)[0]
+
+
+def summarize_buildings(
+    p_mp: list[Any], bfeatures: list[dict[str, Any]], floors_filter: int | None = None
+) -> list[dict[str, Any]]:
+    """Buildings on the parcel (centroid inside, or >=25% of the footprint inside), with
+    attached-neighbour counts. EGiB sometimes registers both halves of a semi-detached
+    house as ONE building spanning two parcels; `share` < 1 flags that case.
+    """
+    parsed = []
+    for bf in bfeatures:
+        try:
+            b_mp = geometry_to_multipolygon(bf["geometry"])
+        except ValueError:
+            continue
+        parsed.append((bf, b_mp))
+    out: list[dict[str, Any]] = []
+    for bf, b_mp in parsed:
+        bcx, bcy = polygon_centroid(b_mp[0][0])
+        share, part_xy = overlap_stats(b_mp, p_mp)
+        if share < 0.25 and not (share > 0 and point_in_multipolygon(bcx, bcy, p_mp)):
+            continue
+        if share < 0.9 and part_xy:
+            bcx, bcy = part_xy  # point on the part of the building that is on this parcel
+        props = bf.get("properties", {})
+        fl_raw = props.get("KONDYGNACJE_NADZIEMNE")
+        try:
+            floors = int(float(fl_raw)) if fl_raw not in (None, "") else None
+        except (TypeError, ValueError):
+            floors = None
+        if floors_filter is not None and floors is not None and floors != floors_filter:
+            continue
+        attached = sum(
+            1 for of, o_mp in parsed if of is not bf and polygons_touch(b_mp, o_mp)
+        )
+        bminx, bminy, bmaxx, bmaxy = coords_bbox(b_mp)
+        out.append(
+            {
+                "id": props.get("ID_BUDYNKU"),
+                "rodzaj": props.get("RODZAJ"),
+                "floors": floors,
+                "area": round(multipolygon_area(b_mp), 1),
+                "verts": len(b_mp[0][0]) - 1,
+                "span": f"{bmaxx-bminx:.1f}x{bmaxy-bminy:.1f}m",
+                "arc": arc_score(b_mp),
+                "attached": attached,
+                "share": round(share, 2),
+                "centroid_xy": [round(bcx, 2), round(bcy, 2)],
+                "geom": bf["geometry"],
+            }
+        )
+    return out
+
+
+def effective_attached(b: dict[str, Any]) -> int:
+    """Attached neighbours, counting a building that continues onto another parcel as attached."""
+    return int(b.get("attached", 0)) + (1 if (b.get("share") or 1.0) < 0.8 else 0)
+
+
+def on_parcel_area(b: dict[str, Any]) -> float:
+    return round((b.get("area") or 0.0) * (b.get("share") or 1.0), 1)
+
+
+def main_residential(buildings: list[dict[str, Any]]) -> dict[str, Any] | None:
+    res = [b for b in buildings if (b.get("rodzaj") or "").lower() in ("m", "mieszkalny")]
+    pool = res or buildings
+    return max(pool, key=on_parcel_area) if pool else None
+
+
+def enrich_parcel(
+    pfeature: dict[str, Any],
+    nationwide: bool,
+    pin_xy: tuple[float, float] | None,
+    floors_filter: int | None = None,
+    include_empty: bool = False,
+) -> dict[str, Any] | None:
+    """Attach buildings (with attached counts), address points, centroid and distance to a parcel."""
+    pid = pfeature["properties"].get("ID_DZIALKI")
+    p_mp = geometry_to_multipolygon(pfeature["geometry"])
+    p_area = multipolygon_area(p_mp)
+    minx, miny, maxx, maxy = coords_bbox(p_mp)
+    bfeats = fetch_buildings_bbox(nationwide, minx - 2, miny - 2, maxx + 2, maxy + 2)
+    inside_b = summarize_buildings(p_mp, bfeats, floors_filter)
+    if not include_empty and not inside_b:
+        return None
+    addrs: list[str] = []
+    postcode = None
+    if not nationwide:
+        for af in fetch_addresses_bbox(False, minx - 5, miny - 5, maxx + 5, maxy + 5):
+            ax, ay = af["geometry"]["coordinates"][:2]
+            if point_in_multipolygon(ax, ay, p_mp):
+                lab = _addr_label(af.get("properties", {}))
+                if lab and lab not in addrs:
+                    addrs.append(lab)
+                    postcode = postcode or af["properties"].get("KOD_POCZTOWY")
+    pcx, pcy = inner_point(p_mp)
+    to_wgs = epsg2180_to_wgs84 if nationwide else epsg2178_to_wgs84
+    plat, plon = to_wgs(pcx, pcy)
+    dist_m = math.hypot(pcx - pin_xy[0], pcy - pin_xy[1]) if pin_xy else None
+    return {
+        "id_dzialki": pid,
+        "area_m2": round(p_area, 2),
+        "crs": "EPSG:2180" if nationwide else "EPSG:2178",
+        "centroid_xy": [round(pcx, 2), round(pcy, 2)],
+        "lat": round(plat, 6),
+        "lon": round(plon, 6),
+        "dist_m": round(dist_m, 1) if dist_m is not None else None,
+        "arc_score": max((b["arc"] for b in inside_b), default=0),
+        "addrs": addrs,
+        "postcode": postcode,
+        "buildings": [{k: v for k, v in b.items() if k != "geom"} for b in inside_b],
+        "parcel_geom": pfeature["geometry"],
+        "building_geoms": [b["geom"] for b in inside_b],
+    }
+
+
+def search_candidates(
+    *,
+    area: float,
+    tol: float,
+    teryt: str | None = None,
+    lat: float | None = None,
+    lon: float | None = None,
+    radius_m: float = 1500.0,
+    pin_lat: float | None = None,
+    pin_lon: float | None = None,
+    floors: int | None = None,
+    include_empty: bool = False,
+    nationwide: bool = False,
+    max_candidates: int = 80,
+    workers: int = 8,
+    verbose: bool = True,
+) -> list[dict[str, Any]]:
+    """Area-filtered EGiB parcel search (Warsaw server-side ECQL or nationwide tiles), enriched."""
+    if pin_lat is None:
+        pin_lat, pin_lon = lat, lon
+    if nationwide:
+        if lat is None or lon is None:
+            raise SystemExit("--nationwide requires --lat and --lon")
+        cx, cy = wgs84_to_2180(lat, lon)
+        radius = float(radius_m)
+        tile = 500.0
+        lo, hi = max(1.0, area - tol), area + tol
+        nx = max(1, math.ceil((2.0 * radius) / tile))
+        step = (2.0 * radius) / nx
+        x0, y0 = cx - radius, cy - radius
+        tiles = [
+            (x0 + ix * step, y0 + iy * step, x0 + (ix + 1) * step, y0 + (iy + 1) * step)
+            for ix in range(nx)
+            for iy in range(nx)
+        ]
+        if verbose:
+            print(f"Querying GUGiK UslugaZbiorcza WFS across {nx}x{nx} tiles ({2*radius:.0f}m span)...")
+        seen: set[str] = set()
+        parcels: list[dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for feats in ex.map(lambda t: _safe(lambda: gugik_egib_wfs_tile("ms:dzialki", t), []), tiles):
+                for feat in feats:
+                    pid = feat["properties"].get("ID_DZIALKI")
+                    if not pid or pid in seen:
+                        continue
+                    seen.add(pid)
+                    a = multipolygon_area(geometry_to_multipolygon(feat["geometry"]))
+                    if lo <= a <= hi:
+                        parcels.append(feat)
+        pin_xy = wgs84_to_2180(pin_lat, pin_lon) if pin_lat is not None and pin_lon is not None else None
+    else:
+        bbox_2178 = None
+        if lat is not None and lon is not None:
+            cx, cy = wgs84_to_2178(lat, lon)
+            r = float(radius_m)
+            bbox_2178 = (cx - r, cy - r, cx + r, cy + r)
+        elif not teryt:
+            raise SystemExit("Provide --district / --teryt or --lat + --lon")
+        cql = build_warsaw_parcel_cql(area, tol, teryt_prefix=teryt, bbox_2178=bbox_2178)
+        if verbose:
+            print(f"Querying Warsaw BGiK WFS: {cql}")
+        data = warsaw_wfs_query("wfs:dzialki", cql, srs_name="EPSG:2178")
+        parcels = data.get("features", [])
+        pin_xy = wgs84_to_2178(pin_lat, pin_lon) if pin_lat is not None and pin_lon is not None else None
+    if verbose:
+        print(f"Matched {len(parcels)} parcels in {area - tol:.1f}..{area + tol:.1f} m2")
+
+    # Closest-to-pin first so the max_candidates cap keeps the most plausible ones
+    if pin_xy:
+        def _d(f: dict[str, Any]) -> float:
+            mp = geometry_to_multipolygon(f["geometry"])
+            x, y = ring_centroid(mp[0][0])
+            return math.hypot(x - pin_xy[0], y - pin_xy[1])
+        parcels.sort(key=_d)
+    parcels = parcels[:max_candidates]
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        results = list(
+            ex.map(
+                lambda p: _safe(lambda: enrich_parcel(p, nationwide, pin_xy, floors, include_empty), None),
+                parcels,
+            )
+        )
+    matches = [m for m in results if m]
+    matches.sort(key=lambda m: (m["dist_m"] if m["dist_m"] is not None else 1e9, abs(m["area_m2"] - area)))
+    return matches
+
+
+def _safe(fn: Any, default: Any) -> Any:
+    try:
+        return fn()
+    except Exception as exc:  # network flakiness must not kill a whole sweep
+        print(f"  warn: {type(exc).__name__}: {str(exc)[:160]}", file=sys.stderr)
+        return default
+
+
+# ---------------------------------------------------------------------------
+# Deterministic candidate scoring (replaces most manual shortlist reasoning)
+# ---------------------------------------------------------------------------
+
+
+def _street_key(s: str) -> str:
+    s = normalize_ascii(s)
+    s = re.sub(r"^(ul\.?|ulica|ulicy|al\.?|aleja|alei|pl\.?|plac|placu)\s+", "", s)
+    s = re.sub(r"[^a-z0-9 ]", "", s).strip()
+    # crude Polish declension stem per word: Sytej/Syta -> syt, Bruzdowej -> bruzdow
+    return " ".join(re.sub(r"(iej|ej|ego|iego|a|y|i|e)$", "", w) if len(w) > 3 else w for w in s.split())
+
+
+def score_candidate(
+    m: dict[str, Any],
+    *,
+    target_area: float | None,
+    tol: float,
+    usable_m2: float | None,
+    fingerprint: dict[str, Any] | None,
+    rcn_parcels: set[str] | None = None,
+) -> tuple[float, list[str]]:
+    """Score a candidate parcel against the listing fingerprint. Returns (score, reasons)."""
+    fp = fingerprint or {}
+    score = 0.0
+    why: list[str] = []
+    if target_area:
+        d = abs(m["area_m2"] - target_area)
+        rel = d / target_area
+        rel2 = abs(m["area_m2"] - 2 * target_area) / (2 * target_area)
+        s1 = 3.0 * max(0.0, 1.0 - rel / 0.05)
+        s2 = 3.0 * max(0.0, 1.0 - rel2 / 0.04) - 0.75
+        if s2 > s1:
+            score += s2
+            why.append(f"shared plot? {m['area_m2']:.0f}~2x listed")
+        else:
+            score += s1
+            if s1 <= 0 and s2 <= 0:
+                # local-only candidate whose area does not fit: graded penalty, capped
+                score -= min(3.0, max(0.0, rel - 0.05) * 7.5)
+            why.append(f"area d={d:.1f}")
+    main = main_residential(m.get("buildings", []))
+    if main is None:
+        score -= 2.0
+        why.append("no building")
+    else:
+        if (main.get("rodzaj") or "").lower() in ("m", "mieszkalny"):
+            score += 1.0
+        storeys = fp.get("storeys_est")
+        fl = main.get("floors")
+        if storeys and fl:
+            if fl == storeys:
+                score += 2.0
+                why.append(f"floors={fl} ok")
+            elif abs(fl - storeys) == 1:
+                score += 0.5
+                why.append(f"floors={fl}~{storeys}")
+            else:
+                score -= 1.0
+                why.append(f"floors={fl}!={storeys}")
+        if usable_m2:
+            expected = usable_m2 / float(storeys or 2)
+            fpa = on_parcel_area(main)
+            ratio = fpa / expected if expected else 0
+            if 0.6 <= ratio <= 1.5:
+                score += 1.5
+                why.append(f"footprint {fpa}m2 ok")
+            elif 0.4 <= ratio <= 2.0:
+                score += 0.5
+            else:
+                score -= 1.0
+                why.append(f"footprint {fpa}m2 off")
+        ptype = fp.get("property_type")
+        att = effective_attached(main)
+        if ptype == "semi-detached":
+            score += 2.0 if att == 1 else (-0.5 if att == 0 else 0.0)
+            why.append(f"attached={att}")
+        elif ptype == "terraced":
+            score += 2.0 if att >= 1 else -1.5
+            why.append(f"attached={att}")
+        elif ptype == "detached":
+            score += 1.0 if att == 0 else -1.5
+            if att:
+                why.append(f"attached={att}!")
+    streets = {_street_key(s) for s in fp.get("street_mentions", []) if s}
+    streets.discard("")
+    if streets and m.get("addrs"):
+        for a in m["addrs"]:
+            ak = _street_key(re.sub(r"\s+\S*\d\S*$", "", a))
+            if any(s and (s == ak or s.split()[0] == ak.split()[0] if ak else False) for s in streets):
+                score += 3.0
+                why.append(f"street match {a}")
+                break
+    if m.get("dist_m") is not None:
+        # DreamHome pins are frequently precise (<150 m) but sometimes km off: steep + long tail.
+        score += 3.5 * math.exp(-m["dist_m"] / 200.0) + 1.0 * math.exp(-m["dist_m"] / 1500.0)
+    if rcn_parcels and m["id_dzialki"] in rcn_parcels:
+        score += 2.5
+        why.append("RCN sale match")
+    return round(score, 2), why
+
+
+def rank_matches(
+    matches: list[dict[str, Any]],
+    *,
+    target_area: float | None,
+    tol: float,
+    usable_m2: float | None,
+    fingerprint: dict[str, Any] | None,
+    rcn_parcels: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    for m in matches:
+        m["score"], m["why"] = score_candidate(
+            m, target_area=target_area, tol=tol, usable_m2=usable_m2,
+            fingerprint=fingerprint, rcn_parcels=rcn_parcels,
+        )
+    matches.sort(key=lambda m: (-m["score"], m["dist_m"] if m["dist_m"] is not None else 1e9))
+    return matches
 
 
 def cmd_search(args: argparse.Namespace) -> int:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    pin_lat = args.pin_lat if args.pin_lat is not None else args.lat
-    pin_lon = args.pin_lon if args.pin_lon is not None else args.lon
-
-    if args.nationwide:
-        if args.lat is None or args.lon is None:
-            raise SystemExit("--nationwide requires --lat and --lon")
-        return _search_nationwide(args, out_dir, pin_lat, pin_lon)
-
     teryt = resolve_warsaw_teryt(args.district) if args.district else args.teryt
-    bbox_2178 = None
-    if args.lat is not None and args.lon is not None:
-        cx, cy = wgs84_to_2178(args.lat, args.lon)
-        r = float(args.radius_m)
-        bbox_2178 = (cx - r, cy - r, cx + r, cy + r)
-    elif not teryt:
-        raise SystemExit("Provide --district / --teryt or --lat + --lon")
-
-    cql = build_warsaw_parcel_cql(args.area, args.tol, teryt_prefix=teryt, bbox_2178=bbox_2178)
-    print(f"Querying Warsaw BGiK WFS: {cql}")
-    data = warsaw_wfs_query("wfs:dzialki", cql, srs_name="EPSG:2178")
-    parcels = data.get("features", [])
-    print(f"Matched {len(parcels)} parcels (totalFeatures={data.get('totalFeatures')})")
-
-    pin_xy = wgs84_to_2178(pin_lat, pin_lon) if (pin_lat is not None and pin_lon is not None) else None
-
-    matches: list[dict[str, Any]] = []
-    for p in parcels[: args.max_candidates]:
-        pid = p["properties"]["ID_DZIALKI"]
-        p_mp = geometry_to_multipolygon(p["geometry"])
-        p_area = multipolygon_area(p_mp)
-        minx, miny, maxx, maxy = coords_bbox(p_mp)
-
-        b_data = warsaw_wfs_query(
-            "wfs:budynki",
-            f"BBOX(GEOMETRY,{minx-1:.2f},{miny-1:.2f},{maxx+1:.2f},{maxy+1:.2f},'EPSG:2178')",
-            srs_name="EPSG:2178",
-        )
-        inside_b: list[dict[str, Any]] = []
-        for bf in b_data.get("features", []):
-            b_mp = geometry_to_multipolygon(bf["geometry"])
-            bcx, bcy = ring_centroid(b_mp[0][0])
-            if not point_in_multipolygon(bcx, bcy, p_mp):
-                continue
-            floors = bf["properties"].get("KONDYGNACJE_NADZIEMNE")
-            rodzaj = bf["properties"].get("RODZAJ")
-            if args.floors is not None and floors != args.floors:
-                continue
-            b_area = multipolygon_area(b_mp)
-            bminx, bminy, bmaxx, bmaxy = coords_bbox(b_mp)
-            inside_b.append(
-                {
-                    "id": bf["properties"].get("ID_BUDYNKU"),
-                    "rodzaj": rodzaj,
-                    "floors": floors,
-                    "area": round(b_area, 1),
-                    "verts": len(b_mp[0][0]) - 1,
-                    "span": f"{bmaxx-bminx:.1f}x{bmaxy-bminy:.1f}m",
-                    "arc": arc_score(b_mp),
-                    "geom": bf["geometry"],
-                }
-            )
-        if not args.include_empty and not inside_b:
-            continue
-
-        a_data = warsaw_wfs_query(
-            "wfs:punkty_adresowe",
-            f"BBOX(SHAPE,{minx-5:.2f},{miny-5:.2f},{maxx+5:.2f},{maxy+5:.2f},'EPSG:2178')",
-            srs_name="EPSG:2178",
-        )
-        addrs: list[str] = []
-        for af in a_data.get("features", []):
-            ax, ay = af["geometry"]["coordinates"][:2]
-            if point_in_multipolygon(ax, ay, p_mp):
-                pr = af["properties"]
-                addr = f"{pr.get('NAZWA_ULICY', '')} {pr.get('NUMER_PORZADKOWY', '')}".strip()
-                if addr:
-                    addrs.append(addr)
-
-        pcx, pcy = ring_centroid(p_mp[0][0])
-        plat, plon = epsg2178_to_wgs84(pcx, pcy)
-        dist_m = math.hypot(pcx - pin_xy[0], pcy - pin_xy[1]) if pin_xy else None
-        max_arc = max((b["arc"] for b in inside_b), default=0)
-
-        matches.append(
-            {
-                "id_dzialki": pid,
-                "area_m2": round(p_area, 2),
-                "crs": "EPSG:2178",
-                "centroid_xy": [round(pcx, 2), round(pcy, 2)],
-                "lat": round(plat, 6),
-                "lon": round(plon, 6),
-                "dist_m": round(dist_m, 1) if dist_m is not None else None,
-                "arc_score": max_arc,
-                "addrs": addrs,
-                "buildings": [{k: v for k, v in b.items() if k != "geom"} for b in inside_b],
-                "parcel_geom": p["geometry"],
-                "building_geoms": [b["geom"] for b in inside_b],
-            }
-        )
-
-    matches.sort(
-        key=lambda m: (
-            m["dist_m"] if m["dist_m"] is not None else 1e9,
-            abs(m["area_m2"] - args.area),
-        )
+    matches = search_candidates(
+        area=args.area, tol=args.tol, teryt=teryt, lat=args.lat, lon=args.lon,
+        radius_m=args.radius_m, pin_lat=args.pin_lat, pin_lon=args.pin_lon,
+        floors=args.floors, include_empty=args.include_empty, nationwide=args.nationwide,
+        max_candidates=args.max_candidates,
     )
-    return _write_search_outputs(matches, out_dir)
-
-
-def _search_nationwide(
-    args: argparse.Namespace,
-    out_dir: Path,
-    pin_lat: float | None,
-    pin_lon: float | None,
-) -> int:
-    cx, cy = wgs84_to_2180(args.lat, args.lon)
-    radius = float(args.radius_m)
-    tile = 500.0
-    lo, hi = max(1.0, args.area - args.tol), args.area + args.tol
-
-    seen_ids: set[str] = set()
-    parcels: list[dict[str, Any]] = []
-    nx = max(1, math.ceil((2.0 * radius) / tile))
-    x0, y0 = cx - radius, cy - radius
-    step = (2.0 * radius) / nx
-    print(f"Querying GUGiK UslugaZbiorcza WFS across {nx}x{nx} tiles ({2*radius:.0f}m span)...")
-    for ix in range(nx):
-        for iy in range(nx):
-            tb = (x0 + ix * step, y0 + iy * step, x0 + (ix + 1) * step, y0 + (iy + 1) * step)
-            for feat in gugik_egib_wfs_tile("ms:dzialki", tb):
-                pid = feat["properties"].get("ID_DZIALKI")
-                if not pid or pid in seen_ids:
-                    continue
-                seen_ids.add(pid)
-                a = multipolygon_area(geometry_to_multipolygon(feat["geometry"]))
-                if lo <= a <= hi:
-                    parcels.append(feat)
-    print(f"Matched {len(parcels)} parcels in {lo:.1f}..{hi:.1f} m2")
-
-    pin_xy = wgs84_to_2180(pin_lat, pin_lon) if (pin_lat is not None and pin_lon is not None) else None
-    matches: list[dict[str, Any]] = []
-    for p in parcels[: args.max_candidates]:
-        pid = p["properties"]["ID_DZIALKI"]
-        p_mp = geometry_to_multipolygon(p["geometry"])
-        p_area = multipolygon_area(p_mp)
-        minx, miny, maxx, maxy = coords_bbox(p_mp)
-        bldgs = gugik_egib_wfs_tile("ms:budynki", (minx - 2, miny - 2, maxx + 2, maxy + 2))
-        inside_b: list[dict[str, Any]] = []
-        for bf in bldgs:
-            b_mp = geometry_to_multipolygon(bf["geometry"])
-            bcx, bcy = ring_centroid(b_mp[0][0])
-            if not point_in_multipolygon(bcx, bcy, p_mp):
-                continue
-            fl_raw = bf["properties"].get("KONDYGNACJE_NADZIEMNE")
-            floors = int(float(fl_raw)) if fl_raw else None
-            if args.floors is not None and floors != args.floors:
-                continue
-            b_area = multipolygon_area(b_mp)
-            bminx, bminy, bmaxx, bmaxy = coords_bbox(b_mp)
-            inside_b.append(
-                {
-                    "id": bf["properties"].get("ID_BUDYNKU"),
-                    "rodzaj": bf["properties"].get("RODZAJ"),
-                    "floors": floors,
-                    "area": round(b_area, 1),
-                    "verts": len(b_mp[0][0]) - 1,
-                    "span": f"{bmaxx-bminx:.1f}x{bmaxy-bminy:.1f}m",
-                    "arc": arc_score(b_mp),
-                    "geom": bf["geometry"],
-                }
-            )
-        if not args.include_empty and not inside_b:
-            continue
-        pcx, pcy = ring_centroid(p_mp[0][0])
-        plat, plon = epsg2180_to_wgs84(pcx, pcy)
-        dist_m = math.hypot(pcx - pin_xy[0], pcy - pin_xy[1]) if pin_xy else None
-        matches.append(
-            {
-                "id_dzialki": pid,
-                "area_m2": round(p_area, 2),
-                "crs": "EPSG:2180",
-                "centroid_xy": [round(pcx, 2), round(pcy, 2)],
-                "lat": round(plat, 6),
-                "lon": round(plon, 6),
-                "dist_m": round(dist_m, 1) if dist_m is not None else None,
-                "arc_score": max((b["arc"] for b in inside_b), default=0),
-                "addrs": [],
-                "buildings": [{k: v for k, v in b.items() if k != "geom"} for b in inside_b],
-                "parcel_geom": p["geometry"],
-                "building_geoms": [b["geom"] for b in inside_b],
-            }
+    listing = None
+    if args.listing_json and Path(args.listing_json).is_file():
+        listing = json.loads(Path(args.listing_json).read_text(encoding="utf-8"))
+    elif (out_dir / "listing.json").is_file():
+        listing = json.loads((out_dir / "listing.json").read_text(encoding="utf-8"))
+    if listing:
+        rank_matches(
+            matches, target_area=args.area, tol=args.tol,
+            usable_m2=listing.get("usable_area_m2"), fingerprint=listing.get("fingerprint"),
         )
-
-    matches.sort(key=lambda m: (m["dist_m"] if m["dist_m"] is not None else 1e9))
     return _write_search_outputs(matches, out_dir)
 
 
-def _write_search_outputs(matches: list[dict[str, Any]], out_dir: Path) -> int:
+def _write_search_outputs(matches: list[dict[str, Any]], out_dir: Path, print_top: int = 25) -> int:
     matches_path = out_dir / "matches.json"
     matches_path.write_text(json.dumps(matches, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    for idx, m in enumerate(matches, start=1):
-        bstr = ", ".join(
-            f"{b['rodzaj']}/{b['floors']}fl/{b['area']}m2/{b['verts']}v/{b['span']}"
-            for b in m["buildings"]
-        )
-        dist = f"{m['dist_m']:5.0f}m" if m["dist_m"] is not None else "    -"
-        print(
-            f"{idx:2d}. dist={dist} | arc={m['arc_score']:2d} | {m['id_dzialki']:22s} "
-            f"| {m['area_m2']:6.2f}m2 | {str(m['addrs']):30s} | {bstr}"
-        )
-
+    print_candidate_table(matches[:print_top])
+    if len(matches) > print_top:
+        print(f"  ... {len(matches) - print_top} more in matches.json")
     svg_path = out_dir / "candidates_grid.svg"
-    svg_path.write_text(build_candidates_grid_svg(matches), encoding="utf-8")
+    svg_path.write_text(build_candidates_grid_svg(matches[:36]), encoding="utf-8")
     png_path = render_svg_to_png(svg_path)
     print(f"Saved {len(matches)} matches to {matches_path}")
     print(f"Grid SVG: {svg_path}" + (f" | PNG: {png_path}" if png_path else ""))
     return 0
+
+
+def print_candidate_table(matches: list[dict[str, Any]]) -> None:
+    for idx, m in enumerate(matches, start=1):
+        main = main_residential(m.get("buildings", []))
+        bstr = (
+            f"{main['rodzaj']}/{main['floors']}fl/{on_parcel_area(main)}m2/att{effective_attached(main)}/{main['span']}"
+            + (f"/share{main.get('share')}" if (main.get('share') or 1) < 0.9 else "")
+            if main else "-"
+        )
+        extra = len(m.get("buildings", [])) - (1 if main else 0)
+        if extra > 0:
+            bstr += f" (+{extra} bldg)"
+        dist = f"{m['dist_m']:5.0f}m" if m.get("dist_m") is not None else "    -"
+        sc = f"{m['score']:5.1f}" if "score" in m else "   - "
+        why = ("; ".join(m.get("why", [])))[:90]
+        print(
+            f"{idx:2d}. s={sc} d={dist} {m['id_dzialki']:24s} {m['area_m2']:7.1f}m2 "
+            f"{(', '.join(m.get('addrs', [])) or '-')[:28]:28s} {bstr} | {why}"
+        )
 
 
 def query_rcn_around(e2180: float, n2180: float, half_m: float = 40.0) -> dict[str, int]:
@@ -1169,10 +1730,18 @@ def _is_likely_blank_ortho_jpeg(data: bytes, size_px: int) -> bool:
     return len(data) < min_real_bytes
 
 
-def fetch_orthophoto(
-    srs: str, cx: float, cy: float, half_span: float, size_px: int
+def srs_for_easting(easting: float) -> str:
+    """Guess the Polish metric CRS from an easting value (EPSG:2178 eastings are ~7.5e6)."""
+    return "EPSG:2178" if easting > 1_000_000 else "EPSG:2180"
+
+
+def fetch_ortho_bbox(
+    srs: str, minx: float, miny: float, maxx: float, maxy: float, width: int, height: int
 ) -> bytes:
-    """Download a GUGiK orthophoto JPEG (HighResolution with blank-tile fallback to StandardResolution)."""
+    """Download a GUGiK orthophoto JPEG for an explicit (Easting, Northing) bbox.
+
+    HighResolution first, with blank-tile fallback to StandardResolution. Returns JPEG bytes.
+    """
     params = {
         "SERVICE": "WMS",
         "VERSION": "1.1.1",
@@ -1180,29 +1749,861 @@ def fetch_orthophoto(
         "LAYERS": "Raster",
         "STYLES": "",
         "SRS": srs,
-        "BBOX": f"{cx-half_span:.2f},{cy-half_span:.2f},{cx+half_span:.2f},{cy+half_span:.2f}",
-        "WIDTH": str(size_px),
-        "HEIGHT": str(size_px),
+        "BBOX": f"{minx:.2f},{miny:.2f},{maxx:.2f},{maxy:.2f}",
+        "WIDTH": str(int(width)),
+        "HEIGHT": str(int(height)),
         "FORMAT": "image/jpeg",
     }
     best: bytes | None = None
+    size_ref = int(math.sqrt(max(1, int(width) * int(height))))
     for base in (GUGIK_ORTO_HIRES_WMS, GUGIK_ORTO_STD_WMS):
         url = base + "?" + urllib.parse.urlencode(params)
-        data, ctype = http_get_bytes(url, timeout=25)
+        try:
+            data, ctype = http_get_bytes(url, timeout=30)
+        except Exception:
+            continue
         if "image" not in ctype.lower():
             continue
-        if not _is_likely_blank_ortho_jpeg(data, size_px):
+        if not _is_likely_blank_ortho_jpeg(data, size_ref):
             return data
         if best is None or len(data) > len(best):
             best = data
     if best is not None:
         return best
-    raise RuntimeError(f"GUGiK WMS returned non-image response for {srs} ({cx},{cy})")
+    raise RuntimeError(f"GUGiK WMS returned no image for {srs} bbox {minx},{miny},{maxx},{maxy}")
+
+
+def fetch_orthophoto(
+    srs: Any,
+    cx: float,
+    cy: float,
+    half_span: float | None = None,
+    size_px: int | None = None,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    size: int | None = None,
+) -> bytes:
+    """Download a square GUGiK orthophoto JPEG centred on (cx, cy). Returns JPEG bytes.
+
+    Canonical call: fetch_orthophoto("EPSG:2178", easting, northing, half_span_m, size_px).
+    Tolerates the common mistake fetch_orthophoto(easting, northing, half_span_m, size_px)
+    (CRS inferred from the easting magnitude) and width=/height=/size= keywords.
+    """
+    if not isinstance(srs, str):
+        # Called without srs: shift arguments right.
+        srs, cx, cy, half_span, size_px = srs_for_easting(float(srs)), srs, cx, cy, half_span  # type: ignore[assignment]
+    if half_span is None:
+        half_span = 30.0
+    w = int(width or size or size_px or 800)
+    h = int(height or w)
+    half_y = float(half_span) * h / w
+    return fetch_ortho_bbox(
+        srs, cx - half_span, cy - half_y, cx + half_span, cy + half_y, w, h
+    )
+
+
+def _overlay_elements(
+    jpeg_bytes: bytes,
+    cx: float,
+    cy: float,
+    half_span: float,
+    size_px: int,
+    target_pid: str | None,
+    parcels: list[dict[str, Any]],
+    buildings: list[dict[str, Any]],
+    addresses: list[dict[str, Any]],
+    ox: float = 0.0,
+    oy: float = 0.0,
+    highlight_buildings: list[dict[str, Any]] | None = None,
+    parcel_labels: dict[str, str] | None = None,
+) -> list[str]:
+    """SVG elements for one orthophoto tile with EGiB overlays, translated by (ox, oy)."""
+    b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+
+    def tx(x: float, y: float) -> tuple[float, float]:
+        px = (x - (cx - half_span)) / (2.0 * half_span) * float(size_px) + ox
+        py = ((cy + half_span) - y) / (2.0 * half_span) * float(size_px) + oy
+        return px, py
+
+    def pts(ring: list[list[float]]) -> str:
+        return " ".join(f"{tx(q[0], q[1])[0]:.1f},{tx(q[0], q[1])[1]:.1f}" for q in ring)
+
+    uri = f"data:image/jpeg;base64,{b64}"
+    els = [
+        f'<image href="{uri}" xlink:href="{uri}" x="{ox}" y="{oy}" width="{size_px}" height="{size_px}"/>'
+    ]
+    for pf in parcels:
+        pid = pf.get("properties", {}).get("ID_DZIALKI")
+        is_target = target_pid is not None and pid == target_pid
+        try:
+            mp = geometry_to_multipolygon(pf["geometry"])
+        except (KeyError, ValueError):
+            continue
+        for poly in mp:
+            if is_target:
+                els.append(f'<polygon points="{pts(poly[0])}" fill="none" stroke="#00e5ff" stroke-width="3"/>')
+            else:
+                els.append(
+                    f'<polygon points="{pts(poly[0])}" fill="none" stroke="rgba(255,255,255,0.5)" stroke-width="1"/>'
+                )
+        if parcel_labels and pid in parcel_labels:
+            lx, ly = tx(*inner_point(mp))
+            els.append(
+                f'<text x="{lx:.1f}" y="{ly:.1f}" fill="#00e5ff" stroke="#000" stroke-width="3" '
+                f'paint-order="stroke" font-family="sans-serif" font-size="14" font-weight="bold" '
+                f'text-anchor="middle">{html.escape(parcel_labels[pid])}</text>'
+            )
+    for bf in buildings:
+        try:
+            mp = geometry_to_multipolygon(bf["geometry"])
+        except (KeyError, ValueError):
+            continue
+        for poly in mp:
+            els.append(
+                f'<polygon points="{pts(poly[0])}" fill="none" stroke="rgba(250,204,21,0.55)" stroke-width="1.2"/>'
+            )
+    for bf in highlight_buildings or []:
+        try:
+            mp = geometry_to_multipolygon(bf["geometry"])
+        except (KeyError, ValueError):
+            continue
+        for poly in mp:
+            els.append(
+                f'<polygon points="{pts(poly[0])}" fill="none" stroke="#facc15" stroke-width="2.4" stroke-dasharray="6 3"/>'
+            )
+    for af in addresses:
+        coords = af.get("geometry", {}).get("coordinates", [])
+        if len(coords) < 2:
+            continue
+        ax, ay = tx(coords[0], coords[1])
+        if not (ox <= ax <= ox + size_px and oy <= ay <= oy + size_px):
+            continue
+        num = html.escape(str(af.get("properties", {}).get("NUMER_PORZADKOWY", "") or ""))
+        els.append(f'<circle cx="{ax:.1f}" cy="{ay:.1f}" r="4" fill="#ef4444" stroke="#fff" stroke-width="1.2"/>')
+        if num:
+            els.append(
+                f'<text x="{ax+6:.1f}" y="{ay+4:.1f}" fill="#fff" stroke="#000" stroke-width="2.5" '
+                f'paint-order="stroke" font-family="sans-serif" font-size="12" font-weight="bold">{num}</text>'
+            )
+    return els
+
+
+def build_ortho_overlay_svg(
+    jpeg_bytes: bytes,
+    cx: float,
+    cy: float,
+    half_span: float,
+    size_px: int,
+    target_pid: str,
+    nearby_parcels: list[dict[str, Any]],
+    target_buildings: list[dict[str, Any]],
+    nearby_addresses: list[dict[str, Any]],
+) -> str:
+    """Build an SVG overlaying EGiB parcels, target buildings, and addresses on an orthophoto."""
+    els = _overlay_elements(
+        jpeg_bytes, cx, cy, half_span, size_px, target_pid, nearby_parcels, [],
+        nearby_addresses, highlight_buildings=target_buildings,
+    )
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+        f'width="{size_px}" height="{size_px}" viewBox="0 0 {size_px} {size_px}">\n'
+        + "\n".join(els)
+        + "\n</svg>"
+    )
+
+
+def build_ortho_sheet(tiles: list[dict[str, Any]], out_svg: Path, cols: int = 3, tile_px: int = 460) -> Path | None:
+    """Compose several labelled orthophoto overlays into ONE image (1 read instead of N).
+
+    Each tile dict: label, jpeg, cx, cy, half, target_pid, parcels, buildings, addresses,
+    highlight (list of building features), optional parcel_labels.
+    """
+    tiles = [t for t in tiles if t.get("jpeg")]
+    if not tiles:
+        return None
+    cols = max(1, min(cols, len(tiles)))
+    rows = math.ceil(len(tiles) / cols)
+    lab_h = 36
+    w, h = cols * tile_px, rows * (tile_px + lab_h)
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+        f'width="{w}" height="{h}" viewBox="0 0 {w} {h}">',
+        f'<rect width="{w}" height="{h}" fill="#111"/>',
+    ]
+    for i, t in enumerate(tiles):
+        r, c = divmod(i, cols)
+        ox, oy = c * tile_px, r * (tile_px + lab_h)
+        parts.extend(
+            _overlay_elements(
+                t["jpeg"], t["cx"], t["cy"], t["half"], tile_px, t.get("target_pid"),
+                t.get("parcels", []), t.get("buildings", []), t.get("addresses", []),
+                ox=ox, oy=oy + lab_h, highlight_buildings=t.get("highlight", []),
+                parcel_labels=t.get("parcel_labels"),
+            )
+        )
+        lines = str(t.get("label", "")).split("\n")[:2]
+        for li, line in enumerate(lines):
+            parts.append(
+                f'<text x="{ox+6}" y="{oy+15+li*16}" fill="{"#00e5ff" if li == 0 else "#ddd"}" '
+                f'font-family="sans-serif" font-size="{14 if li == 0 else 12}" font-weight="bold">'
+                f"{html.escape(line[:70])}</text>"
+            )
+        parts.append(
+            f'<rect x="{ox}" y="{oy}" width="{tile_px}" height="{tile_px+lab_h}" fill="none" stroke="#333"/>'
+        )
+    parts.append("</svg>")
+    out_svg.write_text("\n".join(parts), encoding="utf-8")
+    return render_svg_to_png(out_svg, width=min(w, 1800)) or out_svg
+
+
+def _context_for(nationwide: bool, cx: float, cy: float, half: float) -> dict[str, list[dict[str, Any]]]:
+    x0, y0, x1, y1 = cx - half, cy - half, cx + half, cy + half
+    return {
+        "parcels": _safe(lambda: fetch_parcels_bbox(nationwide, x0, y0, x1, y1), []),
+        "buildings": _safe(lambda: fetch_buildings_bbox(nationwide, x0, y0, x1, y1), []),
+        "addresses": _safe(lambda: fetch_addresses_bbox(nationwide, x0, y0, x1, y1), []),
+    }
+
+
+def ortho_tile_for_match(m: dict[str, Any], half: float, size_px: int, label: str) -> dict[str, Any]:
+    nationwide = m.get("crs") == "EPSG:2180"
+    srs = m.get("crs") or "EPSG:2178"
+    cx, cy = m["centroid_xy"]
+    ctx = _context_for(nationwide, cx, cy, half)
+    jpeg = _safe(lambda: fetch_orthophoto(srs, cx, cy, half, size_px), None)
+    return {
+        "label": label, "jpeg": jpeg, "cx": cx, "cy": cy, "half": half,
+        "target_pid": m["id_dzialki"], "parcels": ctx["parcels"], "buildings": [],
+        "addresses": ctx["addresses"],
+        "highlight": [{"geometry": g} for g in m.get("building_geoms", [])],
+    }
+
+
+def render_match_sheet(
+    matches: list[dict[str, Any]], out_dir: Path, top: int = 6, half: float = 32.0, size_px: int = 460,
+    name: str = "ortho_sheet",
+) -> Path | None:
+    sel = matches[:top]
+
+    def _label(i: int, m: dict[str, Any]) -> str:
+        main = main_residential(m.get("buildings", []))
+        b = f"{main['floors']}fl {on_parcel_area(main)}m2 att{effective_attached(main)}" if main else "no bldg"
+        return (
+            f"#{i+1} {m['id_dzialki']}  {m['area_m2']:.0f}m2"
+            + (f"  s={m['score']}" if "score" in m else "")
+            + f"\n{(', '.join(m.get('addrs', [])) or '-')[:34]} | {b}"
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        tiles = list(ex.map(lambda im: ortho_tile_for_match(im[1], half, size_px, _label(*im)), enumerate(sel)))
+    return build_ortho_sheet(tiles, out_dir / f"{name}.svg", cols=3, tile_px=size_px)
+
+
+# ---------------------------------------------------------------------------
+# GUGiK RCN notarised transactions (price register)
+# ---------------------------------------------------------------------------
+
+
+def _rcn_address(raw: str | None) -> str:
+    if not raw:
+        return ""
+    parts = dict(p.split(":", 1) for p in raw.split(";") if ":" in p)
+    street = (parts.get("UL") or "").replace("ulica ", "ul. ")
+    num = parts.get("NR_PORZ") or ""
+    city = parts.get("MSC") or ""
+    return ", ".join(x for x in (f"{street} {num}".strip(), city) if x)
+
+
+def rcn_transactions(
+    e2180: float, n2180: float, half_m: float = 300.0,
+    layers: tuple[str, ...] = ("ms:dzialki", "ms:budynki", "ms:lokale"), max_features: int = 1500,
+) -> list[dict[str, Any]]:
+    """GUGiK RCN WFS 1.1.0 transactions in a box around an EPSG:2180 point (N,E Box order handled)."""
+    filt = (
+        "<Filter><BBOX><PropertyName>msGeometry</PropertyName>"
+        '<Box srsName="EPSG:2180">'
+        f"<coordinates>{n2180-half_m:.1f},{e2180-half_m:.1f} {n2180+half_m:.1f},{e2180+half_m:.1f}</coordinates>"
+        "</Box></BBOX></Filter>"
+    )
+    out: list[dict[str, Any]] = []
+    for tn in layers:
+        url = GUGIK_RCN_WFS_URL + "?" + urllib.parse.urlencode(
+            {"service": "WFS", "version": "1.1.0", "request": "GetFeature", "typeName": tn,
+             "srsName": "EPSG:2180", "FILTER": filt, "maxFeatures": str(max_features)}
+        )
+        raw, _ = http_get_bytes(url, timeout=40)
+        root = ET.fromstring(raw)
+        for fm in root.iter():
+            if not fm.tag.endswith("featureMember"):
+                continue
+            for feat in fm:
+                props: dict[str, str] = {}
+                xy = None
+                for child in feat:
+                    local = child.tag.split("}", 1)[-1]
+                    if local == "GEOMETRIA":
+                        for g in child.iter():
+                            if (g.tag.endswith("posList") or g.tag.endswith("pos")) and g.text:
+                                nums = [float(v) for v in g.text.split()]
+                                if len(nums) >= 2:
+                                    ns, es = nums[0::2], nums[1::2]
+                                    xy = (sum(es) / len(es), sum(ns) / len(ns))  # (E, N)
+                                break
+                    else:
+                        props[local] = (child.text or "").strip()
+                usable = props.get("LOK_POW_UZYT") or props.get("BUD_POW_UZYT") or ""
+                rec = {
+                    "layer": tn.split(":")[1],
+                    "trans": props.get("TRAN_OZNACZENIE_TRANS"),
+                    "date": props.get("DOK_DATA"),
+                    "price": props.get("TRAN_CENA_BRUTTO") or props.get("NIER_CENA_BRUTTO"),
+                    "market": props.get("TRAN_RODZAJ_RYNKU"),
+                    "kind": props.get("NIER_RODZAJ"),
+                    "parcel_id": props.get("DZI_ID_DZIALKI") or None,
+                    "parcel_area": props.get("DZI_POW_EWID") or None,
+                    "building_id": props.get("BUD_ID_BUDYNKU") or None,
+                    "usable_m2": usable or None,
+                    "rooms": props.get("LOK_LICZBA_IZB") or None,
+                    "address": _rcn_address(props.get("DZI_ADRES") or props.get("BUD_ADRES") or props.get("LOK_ADRES")),
+                    "dist_m": round(math.hypot(xy[0] - e2180, xy[1] - n2180), 1) if xy else None,
+                    "xy_2180": [round(xy[0], 1), round(xy[1], 1)] if xy else None,
+                }
+                out.append(rec)
+    return out
+
+
+def _num(v: Any) -> float | None:
+    try:
+        return float(str(v).replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+
+
+def rcn_area_matches(
+    records: list[dict[str, Any]], plot_area: float | None, usable: float | None,
+    plot_tol_pct: float = 1.0, usable_tol_pct: float = 2.5,
+) -> list[dict[str, Any]]:
+    """Filter RCN records whose parcel area or usable area matches the listing."""
+    hits = []
+    seen: set[tuple[Any, ...]] = set()
+    for r in records:
+        key = (r.get("layer"), r.get("trans"), r.get("usable_m2"), r.get("parcel_id"))
+        if key in seen:
+            continue
+        seen.add(key)
+        pa, ua = _num(r.get("parcel_area")), _num(r.get("usable_m2"))
+        reason = []
+        if plot_area and pa and abs(pa - plot_area) <= max(2.0, plot_area * plot_tol_pct / 100.0):
+            reason.append(f"plot {pa:.0f}")
+        if usable and ua and abs(ua - usable) <= max(2.0, usable * usable_tol_pct / 100.0):
+            reason.append(f"usable {ua:.1f}")
+        if reason:
+            hits.append({**r, "match": "+".join(reason)})
+    hits.sort(key=lambda r: (-(len(r["match"].split("+"))), r.get("dist_m") or 1e9))
+    return hits
+
+
+def print_rcn(records: list[dict[str, Any]], limit: int = 12) -> None:
+    for r in records[:limit]:
+        print(
+            f"  {r.get('date') or '-':10s} {r['layer']:7s} {str(r.get('price') or '-'):>9s} PLN "
+            f"{(r.get('market') or '')[:12]:12s} parcel={r.get('parcel_id') or '-'} "
+            f"pa={r.get('parcel_area') or '-'} use={r.get('usable_m2') or '-'} d={r.get('dist_m')}m "
+            f"{r.get('address') or ''} {('<' + r['match'] + '>') if r.get('match') else ''}"
+        )
+
+
+def cmd_rcn(args: argparse.Namespace) -> int:
+    e, n = wgs84_to_2180(args.lat, args.lon)
+    recs = rcn_transactions(e, n, half_m=args.radius_m)
+    print(f"RCN records within {args.radius_m:.0f} m box: {len(recs)}")
+    if args.plot_area or args.usable:
+        recs = rcn_area_matches(recs, args.plot_area, args.usable)
+        print(f"Area-matching records: {len(recs)}")
+    else:
+        recs.sort(key=lambda r: r.get("dist_m") or 1e9)
+    print_rcn(recs, args.limit)
+    if args.out:
+        Path(args.out).mkdir(parents=True, exist_ok=True)
+        (Path(args.out) / "rcn.json").write_text(json.dumps(recs, indent=1, ensure_ascii=False), encoding="utf-8")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Parcel dossier / address resolution
+# ---------------------------------------------------------------------------
+
+
+def _parse_nested_parens(s: str, i: int) -> tuple[list[Any], int]:
+    items: list[Any] = []
+    buf = ""
+    i += 1
+    while i < len(s):
+        c = s[i]
+        if c == "(":
+            sub, i = _parse_nested_parens(s, i)
+            items.append(sub)
+            continue
+        if c == ")":
+            if buf.strip():
+                items.append(buf.strip())
+            return items, i + 1
+        if c == ",":
+            if buf.strip():
+                items.append(buf.strip())
+            buf = ""
+        else:
+            buf += c
+        i += 1
+    return items, i
+
+
+def wkt_to_multipolygon(wkt: str) -> list[Any]:
+    """Parse POLYGON / MULTIPOLYGON WKT (optionally 'SRID=...;' prefixed) into MultiPolygon coords."""
+    body = wkt.split(";", 1)[-1].strip()
+    start = body.index("(")
+    tree, _ = _parse_nested_parens(body, start)
+
+    def ring(lst: list[str]) -> list[list[float]]:
+        return [[float(a), float(b)] for a, b in (pt.split()[:2] for pt in lst)]
+
+    if body.upper().startswith("MULTIPOLYGON"):
+        return [[ring(r) for r in poly] for poly in tree]
+    return [[ring(r) for r in tree]]
+
+
+def uug_reverse_address(lat: float, lon: float) -> dict[str, Any] | None:
+    """GUGiK UUG reverse geocoder (nationwide PRG address points, includes postcode)."""
+    url = (
+        "https://services.gugik.gov.pl/uug/?request=GetAddressReverse&srid=4326&location="
+        + urllib.parse.quote(f"POINT({lon:.7f} {lat:.7f})")
+    )
+    try:
+        raw, _ = http_get_bytes(url, timeout=15, retries=2)
+        data = json.loads(raw.decode("utf-8"))
+        res = (data.get("results") or {}).get("1")
+        if not res:
+            return None
+        street = (res.get("street") or "").replace("ulica ", "ul. ")
+        label = f"{street} {res.get('number') or ''}".strip()
+        return {
+            "label": label or (res.get("city") or ""),
+            "postcode": res.get("code"),
+            "city": res.get("city"),
+            "distance_m": _num(res.get("distance")),
+        }
+    except Exception:
+        return None
+
+
+def is_warsaw_point(lat: float, lon: float) -> bool:
+    """ULDK parcel TERYT check (1465 = Warszawa) with a bbox fallback."""
+    try:
+        raw, _ = http_get_bytes(
+            GUGIK_ULDK_URL + "?" + urllib.parse.urlencode(
+                {"request": "GetParcelByXY", "xy": f"{lon},{lat},4326", "result": "id"}
+            ),
+            timeout=15, retries=2,
+        )
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        if len(lines) >= 2 and lines[0].strip() == "0":
+            return lines[1].strip().startswith("1465")
+    except Exception:
+        pass
+    return 52.097 <= lat <= 52.368 and 20.851 <= lon <= 21.271
+
+
+def load_parcel_feature(pid: str) -> tuple[dict[str, Any] | None, bool]:
+    """Return (feature, nationwide) for an ID_DZIALKI via Warsaw WFS or ULDK."""
+    if pid.startswith("1465"):
+        res = warsaw_wfs_query("wfs:dzialki", f"ID_DZIALKI='{pid}'")
+        feats = res.get("features", [])
+        return (feats[0] if feats else None), False
+    raw, _ = http_get_bytes(
+        GUGIK_ULDK_URL + "?" + urllib.parse.urlencode(
+            {"request": "GetParcelById", "id": pid, "result": "id,geom_wkt", "srid": "2180"}
+        ),
+        timeout=20,
+    )
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    if len(lines) < 2 or lines[0].strip() != "0":
+        return None, True
+    wkt = lines[1].split("|", 1)[1]
+    mp = wkt_to_multipolygon(wkt)
+    return {"type": "Feature", "properties": {"ID_DZIALKI": pid},
+            "geometry": {"type": "MultiPolygon", "coordinates": mp}}, True
+
+
+def resolve_parcel(pid: str, with_rcn: bool = False, with_neighbours: bool = True) -> dict[str, Any]:
+    """Everything needed to report/save a parcel: area, buildings, address, WGS84 point, links."""
+    feat, nationwide = load_parcel_feature(pid)
+    if feat is None:
+        raise SystemExit(f"Parcel not found: {pid}")
+    p_mp = geometry_to_multipolygon(feat["geometry"])
+    minx, miny, maxx, maxy = coords_bbox(p_mp)
+    bfeats = fetch_buildings_bbox(nationwide, minx - 3, miny - 3, maxx + 3, maxy + 3)
+    blds = summarize_buildings(p_mp, bfeats)
+    main = main_residential(blds)
+    px, py = (main["centroid_xy"] if main else inner_point(p_mp))
+    to_wgs = epsg2180_to_wgs84 if nationwide else epsg2178_to_wgs84
+    lat, lon = to_wgs(px, py)
+
+    addr_label, postcode, addr_src = "", None, None
+    inside: list[str] = []
+    if not nationwide:
+        afs = fetch_addresses_bbox(False, minx - 40, miny - 40, maxx + 40, maxy + 40)
+        best = None
+        for af in afs:
+            ax, ay = af["geometry"]["coordinates"][:2]
+            lab = _addr_label(af.get("properties", {}))
+            if point_in_multipolygon(ax, ay, p_mp):
+                inside.append(lab)
+                if best is None or best[0] > 0:
+                    best = (0.0, af)
+            else:
+                d = math.hypot(ax - px, ay - py)
+                if d <= 40 and (best is None or d < best[0]):
+                    best = (d, af)
+        if best:
+            pr = best[1]["properties"]
+            addr_label, postcode = _addr_label(pr), pr.get("KOD_POCZTOWY")
+            addr_src = "inside parcel" if best[0] == 0 else f"nearest point {best[0]:.0f} m"
+    city = "Warszawa" if not nationwide else None
+    if not addr_label:
+        uug = uug_reverse_address(lat, lon)
+        if uug:
+            addr_label, postcode, city = uug["label"], uug.get("postcode"), uug.get("city")
+            addr_src = f"GUGiK UUG reverse ({uug.get('distance_m') or 0:.0f} m)"
+    gmina = (feat.get("properties", {}).get("NAZWA_GMINY") or "").replace("Dzielnica ", "")
+    full = addr_label
+    if postcode or city:
+        full += ", " + " ".join(x for x in (postcode, city) if x)
+    if gmina and not nationwide:
+        full += f" ({gmina})"
+
+    neighbours: list[dict[str, Any]] = []
+    if with_neighbours:
+        for nf in fetch_parcels_bbox(nationwide, minx - 2, miny - 2, maxx + 2, maxy + 2):
+            nid = nf.get("properties", {}).get("ID_DZIALKI")
+            if not nid or nid == pid:
+                continue
+            try:
+                n_mp = geometry_to_multipolygon(nf["geometry"])
+            except ValueError:
+                continue
+            if polygons_touch(p_mp, n_mp, tol_m=0.4):
+                neighbours.append({"id": nid, "area_m2": round(multipolygon_area(n_mp), 1)})
+
+    rcn: list[dict[str, Any]] = []
+    if with_rcn:
+        e2, n2 = wgs84_to_2180(lat, lon)
+        try:
+            recs = rcn_transactions(e2, n2, half_m=70)
+            akey = _street_key(addr_label) if addr_label else ""
+            rcn = [
+                r for r in recs
+                if r.get("parcel_id") == pid
+                or (main and r.get("building_id") == main.get("id"))
+                or (akey and _street_key(r.get("address", "").split(",")[0]) == akey)
+            ]
+        except Exception as exc:
+            rcn = [{"error": str(exc)[:200]}]
+
+    return {
+        "parcel_id": pid,
+        "nationwide": nationwide,
+        "area_m2": round(multipolygon_area(p_mp), 2),
+        "gmina": gmina or None,
+        "obreb": feat.get("properties", {}).get("NUMER_OBREBU"),
+        "lat": round(lat, 6),
+        "lon": round(lon, 6),
+        "point_source": "main building centroid" if main else "parcel inner point",
+        "address": full.strip(", "),
+        "address_source": addr_src,
+        "addresses_inside": inside,
+        "building_id": main.get("id") if main else None,
+        "buildings": [{k: v for k, v in b.items() if k != "geom"} for b in blds],
+        "neighbours": neighbours,
+        "rcn": rcn,
+        "google_maps": f"https://www.google.com/maps/search/?api=1&query={lat:.6f},{lon:.6f}",
+        "geoportal": f"https://mapy.geoportal.gov.pl/imap/Imgp_2.html?identifyParcel={pid}",
+    }
+
+
+def cmd_parcel_info(args: argparse.Namespace) -> int:
+    for pid in args.parcel_id:
+        info = resolve_parcel(pid, with_rcn=args.rcn)
+        if args.json:
+            print(json.dumps(info, indent=1, ensure_ascii=False))
+            continue
+        print(f"=== {pid} ({'nationwide' if info['nationwide'] else 'Warsaw'}) ===")
+        print(f"  Area:        {info['area_m2']} m2 | gmina={info['gmina']} obreb={info['obreb']}")
+        print(f"  Address:     {info['address'] or '-'}  [{info['address_source']}]  inside={info['addresses_inside']}")
+        print(f"  Point WGS84: {info['lat']}, {info['lon']}  ({info['point_source']})")
+        for b in info["buildings"]:
+            print(
+                f"  Building:    {b['id']} rodzaj={b['rodzaj']} floors={b['floors']} footprint={b['area']} m2 "
+                f"share_on_parcel={b.get('share')} attached={b['attached']} span={b['span']} arc={b['arc']}"
+            )
+        if info["neighbours"]:
+            print("  Neighbours:  " + ", ".join(f"{n['id']} ({n['area_m2']:.0f}m2)" for n in info["neighbours"][:10]))
+        if args.rcn:
+            print(f"  RCN sales:   {len(info['rcn'])}")
+            print_rcn(info["rcn"], 8)
+        print(f"  Google Maps: {info['google_maps']}")
+        print(f"  Geoportal:   {info['geoportal']}")
+        if args.listing_url:
+            print(
+                "  Save (after visual confirmation): python3 find_plot.py update-dreamhome "
+                f"--listing-url \"{args.listing_url}\" --parcel-id \"{pid}\" --confidence high "
+                "--summary \"<evidence>\""
+            )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# around / street / buildings
+# ---------------------------------------------------------------------------
+
+
+def _point_xy(lat: float, lon: float, nationwide: bool) -> tuple[float, float]:
+    return wgs84_to_2180(lat, lon) if nationwide else wgs84_to_2178(lat, lon)
+
+
+def cmd_around(args: argparse.Namespace) -> int:
+    nationwide = args.nationwide or not is_warsaw_point(args.lat, args.lon)
+    cx, cy = _point_xy(args.lat, args.lon, nationwide)
+    r = float(args.radius_m)
+    ctx = _context_for(nationwide, cx, cy, r)
+    rows = []
+    for pf in ctx["parcels"]:
+        try:
+            p_mp = geometry_to_multipolygon(pf["geometry"])
+        except ValueError:
+            continue
+        a = multipolygon_area(p_mp)
+        if args.min_area and a < args.min_area or args.max_area and a > args.max_area:
+            continue
+        blds = summarize_buildings(p_mp, ctx["buildings"], args.floors)
+        if args.floors is not None and not blds:
+            continue
+        px, py = inner_point(p_mp)
+        addrs = [
+            _addr_label(af["properties"]) for af in ctx["addresses"]
+            if point_in_multipolygon(af["geometry"]["coordinates"][0], af["geometry"]["coordinates"][1], p_mp)
+        ]
+        if args.street and not any(_street_key(args.street) in _street_key(x) for x in addrs):
+            continue
+        to_wgs = epsg2180_to_wgs84 if nationwide else epsg2178_to_wgs84
+        lat, lon = to_wgs(px, py)
+        rows.append({
+            "id_dzialki": pf["properties"].get("ID_DZIALKI"), "area_m2": round(a, 2),
+            "crs": "EPSG:2180" if nationwide else "EPSG:2178", "centroid_xy": [round(px, 2), round(py, 2)],
+            "lat": round(lat, 6), "lon": round(lon, 6), "dist_m": round(math.hypot(px - cx, py - cy), 1),
+            "addrs": addrs, "buildings": [{k: v for k, v in b.items() if k != "geom"} for b in blds],
+            "building_geoms": [b["geom"] for b in blds], "parcel_geom": pf["geometry"],
+        })
+    rows.sort(key=lambda m: m["dist_m"])
+    print(f"{len(rows)} parcels within {r:.0f} m box of {args.lat},{args.lon} ({'nationwide' if nationwide else 'Warsaw'})")
+    print_candidate_table(rows[: args.limit])
+    if args.out:
+        out = Path(args.out)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "around.json").write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
+        if args.ortho:
+            half = min(r, 150.0)
+            jpeg = fetch_orthophoto("EPSG:2180" if nationwide else "EPSG:2178", cx, cy, half, 1000)
+            labels = {m["id_dzialki"]: str(i + 1) for i, m in enumerate(rows[: args.limit])}
+            tile = {"label": f"around {args.lat:.5f},{args.lon:.5f} +-{half:.0f} m (numbers = table rows)",
+                    "jpeg": jpeg, "cx": cx, "cy": cy, "half": half, "target_pid": None,
+                    "parcels": ctx["parcels"], "buildings": ctx["buildings"], "addresses": ctx["addresses"],
+                    "parcel_labels": labels}
+            png = build_ortho_sheet([tile], out / "around_ortho.svg", cols=1, tile_px=1000)
+            print(f"Ortho overlay: {png}")
+    return 0
+
+
+def cmd_street(args: argparse.Namespace) -> int:
+    name = args.name.replace("'", "''")
+    cql = f"NAZWA_ULICY ILIKE '%{name}%'"
+    if args.numbers:
+        nums = [n.strip().replace("'", "") for n in args.numbers.split(",") if n.strip()]
+        cql += " AND NUMER_PORZADKOWY IN (" + ",".join(f"'{n}'" for n in nums) + ")"
+    pts = warsaw_wfs_query("wfs:punkty_adresowe", cql).get("features", [])
+    print(f"{len(pts)} Warsaw address points match {args.name!r}")
+    pts = pts[: args.limit]
+    pin_xy = wgs84_to_2178(args.pin_lat, args.pin_lon) if args.pin_lat is not None else None
+
+    def one(af: dict[str, Any]) -> dict[str, Any] | None:
+        ax, ay = af["geometry"]["coordinates"][:2]
+        feats = warsaw_wfs_query("wfs:dzialki", _bbox_cql("GEOMETRY", ax - 0.5, ay - 0.5, ax + 0.5, ay + 0.5)).get("features", [])
+        for pf in feats:
+            if point_in_multipolygon(ax, ay, geometry_to_multipolygon(pf["geometry"])):
+                m = enrich_parcel(pf, False, pin_xy, include_empty=True)
+                if m:
+                    m["address_point"] = _addr_label(af["properties"])
+                return m
+        return None
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        rows = [m for m in ex.map(lambda a: _safe(lambda: one(a), None), pts) if m]
+    seen: set[str] = set()
+    uniq = []
+    for m in rows:
+        if m["id_dzialki"] not in seen:
+            seen.add(m["id_dzialki"])
+            uniq.append(m)
+    if args.area:
+        uniq = [m for m in uniq if abs(m["area_m2"] - args.area) <= args.tol]
+    uniq.sort(key=lambda m: (abs(m["area_m2"] - args.area) if args.area else 0, m.get("dist_m") or 0))
+    print_candidate_table(uniq)
+    if args.out:
+        out = Path(args.out)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "street.json").write_text(json.dumps(uniq, indent=1, ensure_ascii=False), encoding="utf-8")
+        _write_search_outputs(uniq, out, print_top=0) if args.as_matches else None
+    return 0
+
+
+def cmd_buildings(args: argparse.Namespace) -> int:
+    lo, hi = (float(x) for x in args.footprint.split(":"))
+    nationwide = False
+    if args.lat is not None:
+        nationwide = args.nationwide or not is_warsaw_point(args.lat, args.lon)
+    feats: list[dict[str, Any]] = []
+    if nationwide:
+        cx, cy = wgs84_to_2180(args.lat, args.lon)
+        r = min(float(args.radius_m), 1500.0)
+        n = max(1, math.ceil(2 * r / 500.0))
+        st = 2 * r / n
+        tiles = [(cx - r + i * st, cy - r + j * st, cx - r + (i + 1) * st, cy - r + (j + 1) * st)
+                 for i in range(n) for j in range(n)]
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for fs in ex.map(lambda t: _safe(lambda: gugik_egib_wfs_tile("ms:budynki", t), []), tiles):
+                feats.extend(fs)
+    else:
+        clauses = [f"area(GEOMETRY) BETWEEN {lo:.1f} AND {hi:.1f}"]
+        if args.rodzaj:
+            clauses.append(f"RODZAJ='{args.rodzaj}'")
+        if args.floors is not None:
+            clauses.append(f"KONDYGNACJE_NADZIEMNE={int(args.floors)}")
+        if args.lat is not None:
+            cx, cy = wgs84_to_2178(args.lat, args.lon)
+            r = float(args.radius_m)
+            clauses.insert(0, _bbox_cql("GEOMETRY", cx - r, cy - r, cx + r, cy + r))
+        elif args.district:
+            clauses.insert(0, f"ID_BUDYNKU LIKE '{resolve_warsaw_teryt(args.district)}.%'")
+            cx = cy = None  # type: ignore[assignment]
+        else:
+            raise SystemExit("Provide --lat/--lon or --district")
+        feats = warsaw_wfs_query("wfs:budynki", " AND ".join(clauses)).get("features", [])
+    rows = []
+    seen: set[str] = set()
+    for bf in feats:
+        pr = bf.get("properties", {})
+        bid = pr.get("ID_BUDYNKU")
+        if bid in seen:
+            continue
+        seen.add(bid)
+        mp = geometry_to_multipolygon(bf["geometry"])
+        a = multipolygon_area(mp)
+        try:
+            fl = int(float(pr.get("KONDYGNACJE_NADZIEMNE"))) if pr.get("KONDYGNACJE_NADZIEMNE") not in (None, "") else None
+        except (TypeError, ValueError):
+            fl = None
+        if not (lo <= a <= hi) or (args.floors is not None and fl != args.floors):
+            continue
+        if args.rodzaj and nationwide and (pr.get("RODZAJ") or "") != args.rodzaj:
+            continue
+        bx, by = polygon_centroid(mp[0][0])
+        d = math.hypot(bx - cx, by - cy) if args.lat is not None else 0.0
+        rows.append({"id": bid, "floors": fl, "area": round(a, 1), "xy": [bx, by], "dist_m": round(d, 1),
+                     "geom": bf["geometry"], "arc": arc_score(mp)})
+    rows.sort(key=lambda r: r["dist_m"])
+    rows = rows[: args.limit]
+
+    def ctx_row(r: dict[str, Any]) -> dict[str, Any]:
+        bx, by = r["xy"]
+        ctx = _context_for(nationwide, bx, by, 25.0)
+        b_mp = geometry_to_multipolygon(r["geom"])
+        r["attached"] = sum(
+            1 for of in ctx["buildings"]
+            if of.get("properties", {}).get("ID_BUDYNKU") != r["id"]
+            and polygons_touch(b_mp, geometry_to_multipolygon(of["geometry"]))
+        )
+        r["parcel"] = None
+        for pf in ctx["parcels"]:
+            p_mp = geometry_to_multipolygon(pf["geometry"])
+            if point_in_multipolygon(bx, by, p_mp):
+                r["parcel"] = {"id": pf["properties"].get("ID_DZIALKI"), "area_m2": round(multipolygon_area(p_mp), 1)}
+                r["addrs"] = [_addr_label(af["properties"]) for af in ctx["addresses"]
+                              if point_in_multipolygon(*af["geometry"]["coordinates"][:2], p_mp)]
+                break
+        r["_ctx"] = ctx
+        return r
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        rows = list(ex.map(lambda r: _safe(lambda: ctx_row(r), r), rows))
+    want = {"semi-detached": lambda a: a == 1, "terraced": lambda a: a >= 1, "detached": lambda a: a == 0}
+    if args.type in want:
+        rows = [r for r in rows if want[args.type](r.get("attached", 0))]
+    print(f"{len(rows)} buildings ({lo:.0f}-{hi:.0f} m2 footprint, floors={args.floors}, type={args.type})")
+    for i, r in enumerate(rows, 1):
+        p = r.get("parcel") or {}
+        print(f"{i:2d}. d={r['dist_m']:6.0f}m {r['id']:28s} {r['floors']}fl {r['area']:6.1f}m2 att={r.get('attached')} "
+              f"arc={r['arc']} parcel={p.get('id')} ({p.get('area_m2')}m2) {', '.join(r.get('addrs', []))[:40]}")
+    if args.out:
+        out = Path(args.out)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "buildings.json").write_text(
+            json.dumps([{k: v for k, v in r.items() if k not in ("geom", "_ctx")} for r in rows], indent=1, ensure_ascii=False),
+            encoding="utf-8")
+        if not args.no_sheet and rows:
+            srs = "EPSG:2180" if nationwide else "EPSG:2178"
+            sel = rows[: args.sheet_top]
+
+            def tile(ir: tuple[int, dict[str, Any]]) -> dict[str, Any]:
+                i, r = ir
+                bx, by = r["xy"]
+                ctx = r.get("_ctx") or {"parcels": [], "addresses": []}
+                p = r.get("parcel") or {}
+                return {"label": f"#{i+1} {r['floors']}fl {r['area']:.0f}m2 att{r.get('attached')}\n"
+                                 f"{p.get('id')} {', '.join(r.get('addrs', []))[:30]}",
+                        "jpeg": _safe(lambda: fetch_orthophoto(srs, bx, by, args.half_span_m, 320), None),
+                        "cx": bx, "cy": by, "half": args.half_span_m, "target_pid": p.get("id"),
+                        "parcels": ctx["parcels"], "addresses": ctx["addresses"],
+                        "highlight": [{"geometry": r["geom"]}]}
+
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                tiles = list(ex.map(tile, enumerate(sel)))
+            png = build_ortho_sheet(tiles, out / "buildings_sheet.svg", cols=4, tile_px=320)
+            print(f"Building sheet (1 image, {len(tiles)} tiles): {png}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# ortho
+# ---------------------------------------------------------------------------
 
 
 def cmd_ortho(args: argparse.Namespace) -> int:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
+    half_span = float(args.half_span_m)
+    size_px = int(args.size)
+
+    if args.lat is not None and args.lon is not None and not args.parcel_id and not args.from_matches:
+        nationwide = not is_warsaw_point(args.lat, args.lon)
+        cx, cy = _point_xy(args.lat, args.lon, nationwide)
+        ctx = _context_for(nationwide, cx, cy, half_span)
+        jpeg = fetch_orthophoto("EPSG:2180" if nationwide else "EPSG:2178", cx, cy, half_span, size_px)
+        tile = {"label": f"{args.lat:.5f},{args.lon:.5f} +-{half_span:.0f} m", "jpeg": jpeg, "cx": cx, "cy": cy,
+                "half": half_span, "target_pid": None, "parcels": ctx["parcels"], "buildings": ctx["buildings"],
+                "addresses": ctx["addresses"]}
+        png = build_ortho_sheet([tile], out_dir / f"area_{args.lat:.5f}_{args.lon:.5f}.svg", cols=1, tile_px=size_px)
+        print(f"Area overlay: {png}")
+        return 0
 
     parcel_ids: list[str] = list(args.parcel_id or [])
     if args.from_matches:
@@ -1211,110 +2612,267 @@ def cmd_ortho(args: argparse.Namespace) -> int:
             if m["id_dzialki"] not in parcel_ids:
                 parcel_ids.append(m["id_dzialki"])
     if not parcel_ids:
-        raise SystemExit("Provide --parcel-id <ID> or --from-matches <matches.json>")
+        raise SystemExit("Provide --parcel-id <ID>, --from-matches <matches.json>, or --lat/--lon")
 
-    half_span = float(args.half_span_m)
-    size_px = int(args.size)
-
-    for pid in parcel_ids:
-        is_warsaw = pid.startswith("1465")
-        if is_warsaw:
-            srs = "EPSG:2178"
-            p_res = warsaw_wfs_query("wfs:dzialki", f"ID_DZIALKI='{pid}'", srs_name=srs)
-            if not p_res.get("features"):
-                print(f"Parcel not found in Warsaw WFS: {pid}")
-                continue
-            pf = p_res["features"][0]
-            p_mp = geometry_to_multipolygon(pf["geometry"])
-            cx, cy = ring_centroid(p_mp[0][0])
-            area_m2 = multipolygon_area(p_mp)
-            lat, lon = epsg2178_to_wgs84(cx, cy)
-            bbox_cql = (
-                f"BBOX(GEOMETRY,{cx-half_span:.2f},{cy-half_span:.2f},"
-                f"{cx+half_span:.2f},{cy+half_span:.2f},'EPSG:2178')"
-            )
-            nearby_p = warsaw_wfs_query("wfs:dzialki", bbox_cql, srs_name=srs).get("features", [])
-            nearby_b = warsaw_wfs_query("wfs:budynki", bbox_cql, srs_name=srs).get("features", [])
-            nearby_a = warsaw_wfs_query(
-                "wfs:punkty_adresowe",
-                f"BBOX(SHAPE,{cx-half_span:.2f},{cy-half_span:.2f},"
-                f"{cx+half_span:.2f},{cy+half_span:.2f},'EPSG:2178')",
-                srs_name=srs,
-            ).get("features", [])
-        else:
-            srs = "EPSG:2180"
-            uldk_u = (
-                GUGIK_ULDK_URL
-                + "?"
-                + urllib.parse.urlencode(
-                    {"request": "GetParcelById", "id": pid, "result": "id,geom_wkt", "srid": "2180"}
-                )
-            )
-            raw_uldk, _ = http_get_bytes(uldk_u, timeout=20)
-            lines = raw_uldk.decode("utf-8", errors="replace").splitlines()
-            if len(lines) < 2 or lines[0].strip() != "0":
-                print(f"Parcel not found in ULDK: {pid}")
-                continue
-            wkt = lines[1].split("|", 1)[1]
-            pts_m = re.findall(r"(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)", wkt)
-            ring = [[float(x), float(y)] for x, y in pts_m]
-            p_mp = [[ring]]
-            cx, cy = ring_centroid(ring)
-            area_m2 = multipolygon_area(p_mp)
-            lat, lon = epsg2180_to_wgs84(cx, cy)
-            tb = (cx - half_span, cy - half_span, cx + half_span, cy + half_span)
-            nearby_p = gugik_egib_wfs_tile("ms:dzialki", tb)
-            nearby_b = gugik_egib_wfs_tile("ms:budynki", tb)
-            nearby_a = []
-
-        target_b: list[dict[str, Any]] = []
-        for bf in nearby_b:
-            b_mp = geometry_to_multipolygon(bf["geometry"])
-            bcx, bcy = ring_centroid(b_mp[0][0])
-            if point_in_multipolygon(bcx, bcy, p_mp):
-                target_b.append(bf)
-
+    def one(pid: str) -> dict[str, Any] | None:
+        feat, nationwide = load_parcel_feature(pid)
+        if feat is None:
+            print(f"Parcel not found: {pid}")
+            return None
+        srs = "EPSG:2180" if nationwide else "EPSG:2178"
+        p_mp = geometry_to_multipolygon(feat["geometry"])
+        cx, cy = inner_point(p_mp)
+        ctx = _context_for(nationwide, cx, cy, half_span)
+        target_b = [bf for bf in ctx["buildings"]
+                    if point_in_multipolygon(*polygon_centroid(geometry_to_multipolygon(bf["geometry"])[0][0]), p_mp)]
         jpeg = fetch_orthophoto(srs, cx, cy, half_span, size_px)
         safe = pid.replace("/", "_")
-        jpg_path = out_dir / f"{safe}.jpg"
-        jpg_path.write_bytes(jpeg)
-
-        svg = build_ortho_overlay_svg(
-            jpeg, cx, cy, half_span, size_px, pid, nearby_p, target_b, nearby_a
-        )
+        (out_dir / f"{safe}.jpg").write_bytes(jpeg)
+        svg = build_ortho_overlay_svg(jpeg, cx, cy, half_span, size_px, pid, ctx["parcels"], target_b, ctx["addresses"])
         svg_path = out_dir / f"{safe}_overlay.svg"
         svg_path.write_text(svg, encoding="utf-8")
         png_path = render_svg_to_png(svg_path)
-
-        addrs_inside: list[str] = []
-        for af in nearby_a:
-            ax, ay = af["geometry"]["coordinates"][:2]
-            if point_in_multipolygon(ax, ay, p_mp):
-                pr = af["properties"]
-                addrs_inside.append(
-                    f"{pr.get('NAZWA_ULICY', '')} {pr.get('NUMER_PORZADKOWY', '')} "
-                    f"({pr.get('KOD_POCZTOWY', '')})".strip()
-                )
-
-        print(f"=== {pid} ===")
-        print(f"  Area ({srs}): {area_m2:.2f} m2")
-        print(f"  Centroid WGS84: {lat:.6f}, {lon:.6f}")
-        print(f"  Addresses:      {addrs_inside}")
+        to_wgs = epsg2180_to_wgs84 if nationwide else epsg2178_to_wgs84
+        lat, lon = to_wgs(cx, cy)
+        addrs = [_addr_label(af["properties"]) for af in ctx["addresses"]
+                 if point_in_multipolygon(*af["geometry"]["coordinates"][:2], p_mp)]
+        lines = [f"=== {pid} ===", f"  Area ({srs}): {multipolygon_area(p_mp):.2f} m2",
+                 f"  Centroid WGS84: {lat:.6f}, {lon:.6f}", f"  Addresses:      {addrs}"]
         for bf in target_b:
             bp = bf["properties"]
             ba = multipolygon_area(geometry_to_multipolygon(bf["geometry"]))
-            print(
-                f"  Building:       {bp.get('ID_BUDYNKU')} | rodzaj={bp.get('RODZAJ')} "
-                f"| floors={bp.get('KONDYGNACJE_NADZIEMNE')} | footprint={ba:.2f} m2"
-            )
-        print(f"  Google Maps:    https://www.google.com/maps/search/?api=1&query={lat:.6f},{lon:.6f}")
-        print(f"  Geoportal:      https://mapy.geoportal.gov.pl/imap/Imgp_2.html?identifyParcel={pid}")
-        print(f"  Overlay SVG:    {svg_path}" + (f" | PNG: {png_path}" if png_path else ""))
+            lines.append(f"  Building:       {bp.get('ID_BUDYNKU')} | rodzaj={bp.get('RODZAJ')} "
+                         f"| floors={bp.get('KONDYGNACJE_NADZIEMNE')} | footprint={ba:.2f} m2")
+        lines.append(f"  Overlay:        {png_path or svg_path}")
         if args.check_rcn:
             e2180, n2180 = wgs84_to_2180(lat, lon)
-            rcn = query_rcn_around(e2180, n2180)
-            print(f"  RCN nearby:     {rcn}")
+            lines.append(f"  RCN nearby:     {query_rcn_around(e2180, n2180)}")
+        print("\n".join(lines))
+        return {"label": f"{pid}  {multipolygon_area(p_mp):.0f}m2\n{', '.join(addrs)[:40]}", "jpeg": jpeg,
+                "cx": cx, "cy": cy, "half": half_span, "target_pid": pid, "parcels": ctx["parcels"],
+                "addresses": ctx["addresses"], "highlight": target_b}
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        tiles = [t for t in ex.map(lambda p: _safe(lambda: one(p), None), parcel_ids) if t]
+    if len(tiles) > 1:
+        png = build_ortho_sheet(tiles, out_dir / "ortho_sheet.svg", cols=3, tile_px=min(size_px, 460))
+        print(f"Combined sheet (read this ONE image instead of each overlay): {png}")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# auto (one-shot fast path)
+# ---------------------------------------------------------------------------
+
+
+def _feat_area_xy(f: dict[str, Any]) -> tuple[float, float, float]:
+    mp = geometry_to_multipolygon(f["geometry"])
+    x, y = ring_centroid(mp[0][0])
+    return multipolygon_area(mp), x, y
+
+
+def collect_candidate_pool(
+    *, area: float | None, lat: float | None, lon: float | None, in_warsaw: bool,
+    district: str | None, radius_m: float = 3000.0, local_m: float = 200.0,
+    tol: float | None = None, want_double: bool = True,
+) -> tuple[dict[str, list[Any]], str]:
+    """Merge several cheap candidate sources into one pool {pid: [feature, {tags}]}.
+
+    Sources (benchmark-driven, see SKILL.md): `area` (+-8% within radius), `area2x` (semi-detached
+    halves often sit on one undivided parcel of ~2x the advertised plot), `local` (every parcel
+    near the pin - DreamHome pins are frequently within ~150 m), `district` (tight tolerance).
+    """
+    pool: dict[str, list[Any]] = {}
+    used: list[str] = []
+
+    def add(feats: list[dict[str, Any]], tag: str) -> None:
+        n = 0
+        for f in feats:
+            pid = f.get("properties", {}).get("ID_DZIALKI")
+            if not pid:
+                continue
+            pool.setdefault(pid, [f, set()])[1].add(tag)
+            n += 1
+        used.append(f"{tag}:{n}")
+
+    tol_a = tol or (max(8.0, 0.08 * area) if area else 0.0)
+    tol_2 = max(12.0, 0.05 * 2 * area) if area else 0.0
+    if in_warsaw:
+        if lat is not None:
+            cx, cy = wgs84_to_2178(lat, lon)
+            box = (cx - radius_m, cy - radius_m, cx + radius_m, cy + radius_m)
+            if area:
+                add(_safe(lambda: warsaw_wfs_query("wfs:dzialki", build_warsaw_parcel_cql(area, tol_a, bbox_2178=box)).get("features", []), []), "area")
+                if want_double:
+                    add(_safe(lambda: warsaw_wfs_query("wfs:dzialki", build_warsaw_parcel_cql(2 * area, tol_2, bbox_2178=box)).get("features", []), []), "area2x")
+            loc = _safe(lambda: fetch_parcels_bbox(False, cx - local_m, cy - local_m, cx + local_m, cy + local_m), [])
+            add([f for f in loc if 80.0 <= _feat_area_xy(f)[0] <= 30000.0], "local")
+        if area and district:
+            teryt = resolve_warsaw_teryt(district)
+            add(_safe(lambda: warsaw_wfs_query("wfs:dzialki", build_warsaw_parcel_cql(area, max(3.0, 0.006 * area), teryt_prefix=teryt)).get("features", []), []), "district")
+    elif lat is not None:
+        cx, cy = wgs84_to_2180(lat, lon)
+        r = min(radius_m, 2000.0)
+        n = max(1, math.ceil(2 * r / 500.0))
+        st = 2 * r / n
+        tiles = [(cx - r + i * st, cy - r + j * st, cx - r + (i + 1) * st, cy - r + (j + 1) * st)
+                 for i in range(n) for j in range(n)]
+        allf: dict[str, dict[str, Any]] = {}
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for fs in ex.map(lambda t: _safe(lambda: gugik_egib_wfs_tile("ms:dzialki", t), []), tiles):
+                for f in fs:
+                    allf.setdefault(f["properties"].get("ID_DZIALKI") or str(id(f)), f)
+        a_hits, a2_hits, loc = [], [], []
+        for f in allf.values():
+            a, x, y = _feat_area_xy(f)
+            if area and abs(a - area) <= tol_a:
+                a_hits.append(f)
+            if area and want_double and abs(a - 2 * area) <= tol_2:
+                a2_hits.append(f)
+            if abs(x - cx) <= local_m and abs(y - cy) <= local_m and 80.0 <= a <= 30000.0:
+                loc.append(f)
+        add(a_hits, "area")
+        if want_double:
+            add(a2_hits, "area2x")
+        add(loc, "local")
+    return pool, " ".join(used) + f" (tol {tol_a:.0f} m2)"
+
+
+def preselect_pool(
+    pool: dict[str, list[Any]], area: float | None, pin_xy: tuple[float, float] | None,
+    local_cap: int = 50, area_cap: int = 90,
+) -> list[tuple[dict[str, Any], set[str]]]:
+    """Cheap pre-ranking before the expensive per-parcel enrichment."""
+    rows = []
+    for f, tags in pool.values():
+        a, x, y = _feat_area_xy(f)
+        d = math.hypot(x - pin_xy[0], y - pin_xy[1]) if pin_xy else 0.0
+        rel = min(abs(a - area) / area, abs(a - 2 * area) / (2 * area) + 0.02) if area else 1.0
+        rows.append((f, tags, d, rel))
+    local = sorted((r for r in rows if "local" in r[1]), key=lambda r: r[2])[:local_cap]
+    chosen = {id(r[0]) for r in local}
+    others = sorted((r for r in rows if id(r[0]) not in chosen), key=lambda r: r[3] / 0.05 + r[2] / 1500.0)
+    sel = local + others[:area_cap]
+    return [(r[0], r[1]) for r in sel]
+
+
+def cmd_auto(args: argparse.Namespace) -> int:
+    t0 = time.time()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    info = inspect_listing(args.url, out, max_photos=args.max_photos)
+    print_listing_summary(info, out)
+    fp = info.get("fingerprint", {})
+    area = args.area or info.get("plot_area_m2")
+    usable = args.usable or info.get("usable_area_m2")
+    lat = args.lat if args.lat is not None else info.get("lat")
+    lon = args.lon if args.lon is not None else info.get("lon")
+    if args.blind:
+        # Re-verification / benchmarking: ignore any saved exact pin and prior result.
+        info["prior_antigravity"] = None
+        if args.lat is None:
+            lat, lon = info.get("inferred_lat"), info.get("inferred_lon")
+    district = args.district or fp.get("warsaw_district")
+    in_warsaw = is_warsaw_point(lat, lon) if lat is not None else bool(district)
+    print(f"\nMode: {'Warsaw BGiK' if in_warsaw else 'nationwide GUGiK'} | area={area} usable={usable} "
+          f"pin={lat},{lon} district={district}")
+
+    pool, stage = collect_candidate_pool(
+        area=area, lat=lat, lon=lon, in_warsaw=in_warsaw, district=district,
+        radius_m=args.radius_m, local_m=args.local_m, tol=args.tol,
+        want_double=fp.get("property_type") in ("semi-detached", "terraced", "unknown"),
+    )
+    print(f"Candidate pool: {stage}")
+    nationwide = not in_warsaw
+    pin_xy = _point_xy(lat, lon, nationwide) if lat is not None else None
+    selected = preselect_pool(pool, area, pin_xy, local_cap=args.local_cap, area_cap=args.max_candidates)
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        enriched = list(ex.map(
+            lambda ft: _safe(lambda: enrich_parcel(ft[0], nationwide, pin_xy), None), selected))
+    matches = []
+    for (feat, tags), m in zip(selected, enriched):
+        if m:
+            m["sources"] = sorted(tags)
+            matches.append(m)
+    print(f"  -> {len(matches)} enriched candidates with buildings (from {len(pool)} parcels)")
+    tol_used = args.tol or max(8.0, 0.08 * area) if area else 0.0
+
+    rcn_hits: list[dict[str, Any]] = []
+    if lat is not None and not args.no_rcn:
+        e2, n2 = wgs84_to_2180(lat, lon)
+        recs = _safe(lambda: rcn_transactions(e2, n2, half_m=args.rcn_radius_m), [])
+        rcn_hits = rcn_area_matches(recs, area, usable)
+    rcn_parcels = {r["parcel_id"] for r in rcn_hits if r.get("parcel_id")}
+
+    if matches:
+        rank_matches(matches, target_area=area, tol=tol_used, usable_m2=usable, fingerprint=fp, rcn_parcels=rcn_parcels)
+        prior = info.get("prior_antigravity") or {}
+        for m in matches:
+            if prior.get("parcel_id") and m["id_dzialki"] == prior["parcel_id"]:
+                m["why"].append(f"PRIOR Antigravity result ({prior.get('confidence')})")
+                m["score"] = round(m["score"] + 1.0, 2)
+        matches.sort(key=lambda m: (-m["score"], m["dist_m"] if m["dist_m"] is not None else 1e9))
+        _write_search_outputs(matches, out, print_top=args.print_top)
+    else:
+        print("No area match. Fallbacks: rerun with --tol 40 / --district, or building-first:\n"
+              f"  python3 find_plot.py buildings --lat {lat} --lon {lon} --radius-m 1500 "
+              f"--footprint {int((usable or 150) / (fp.get('storeys_est') or 2) * 0.65)}:"
+              f"{int((usable or 150) / (fp.get('storeys_est') or 2) * 1.5)} "
+              f"{'--floors ' + str(fp['storeys_est']) if fp.get('storeys_est') else ''} --out {out}")
+    if rcn_hits:
+        print(f"\nRCN area-matching sales near pin ({len(rcn_hits)}):")
+        print_rcn(rcn_hits, 8)
+
+    sheet = None
+    if matches and not args.no_ortho:
+        sheet = render_match_sheet(matches, out, top=args.top)
+        print(f"\nOrtho sheet (top {min(args.top, len(matches))}, cyan=parcel, yellow=EGiB building, red=address): {sheet}")
+
+    top = matches[0] if matches else None
+    margin = (matches[0]["score"] - matches[1]["score"]) if len(matches) > 1 else (matches[0]["score"] if matches else 0)
+    summary = {
+        "url": args.url, "title": info.get("title"), "plot_area_m2": area, "usable_m2": usable,
+        "pin": [lat, lon], "fingerprint": fp, "prior_antigravity": info.get("prior_antigravity"),
+        "existing_exact_pin": info.get("existing_exact_pin"), "stage": stage, "tol": tol_used,
+        "n_candidates": len(matches), "score_margin_top1_top2": round(margin, 2),
+        "top": [{k: m.get(k) for k in ("id_dzialki", "area_m2", "score", "why", "addrs", "lat", "lon", "dist_m", "buildings")}
+                for m in matches[: args.top]],
+        "rcn_matches": rcn_hits[:15],
+        "files": {"contact_sheet": info.get("contact_sheet"), "ortho_sheet": str(sheet) if sheet else None,
+                  "matches": str(out / "matches.json"), "grid": str(out / "candidates_grid.svg.png")},
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+    (out / "summary.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding="utf-8")
+    print(f"\nSummary: {out / 'summary.json'}  ({summary['elapsed_s']} s)")
+    print("NEXT (keep it short):")
+    print(f"  1. read_file {info.get('contact_sheet')}  (+ at most 2-3 single photos / floor plans)")
+    if sheet:
+        print(f"  2. read_file {sheet}")
+    if top:
+        print(f"  3. python3 find_plot.py parcel-info --parcel-id \"{top['id_dzialki']}\" --rcn --listing-url \"{args.url}\"")
+        print(f"  4. python3 find_plot.py update-dreamhome --listing-url \"{args.url}\" --parcel-id \"<ID>\" "
+              f"--confidence high --summary \"<evidence>\"")
+        if margin >= 3 and any("street match" in w for w in top.get("why", [])):
+            print("  hint: top-1 leads by >=3 points with a street match; confirm visually and save.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# DreamHome write-back
+# ---------------------------------------------------------------------------
+
+
+def detect_conversation_id(explicit: str | None = None) -> str | None:
+    if explicit:
+        return explicit
+    for key in ("ANTIGRAVITY_CONVERSATION_ID", "AGY_CONVERSATION_ID", "CONVERSATION_ID"):
+        if os.environ.get(key):
+            return os.environ[key]
+    for cand in (os.getcwd(), os.environ.get("PWD", "")):
+        m = re.search(r"/brain/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", cand or "")
+        if m:
+            return m.group(1)
+    return None
 
 
 def cmd_update_dreamhome(args: argparse.Namespace) -> int:
@@ -1327,17 +2885,32 @@ def cmd_update_dreamhome(args: argparse.Namespace) -> int:
         )
     clean_url = base_url + listing_path
 
+    conv = detect_conversation_id(args.conversation_id)
+    if not conv:
+        raise SystemExit("Pass --conversation-id (could not detect it from env or the working directory)")
+
+    lat, lon, address, building_id = args.lat, args.lon, args.address, args.building_id
+    if lat is None or lon is None or not address:
+        res = resolve_parcel(args.parcel_id, with_neighbours=False)
+        lat = lat if lat is not None else res["lat"]
+        lon = lon if lon is not None else res["lon"]
+        address = address or res["address"]
+        building_id = building_id or res["building_id"]
+        print(f"Resolved from parcel: {address} @ {lat}, {lon} ({res['point_source']}; address {res['address_source']})")
+    if not address:
+        raise SystemExit("Could not resolve an address; pass --address")
+
     raw_html, _ = http_get_bytes(clean_url, timeout=20)
     existing_pin = extract_dreamhome_exact_pin(raw_html.decode("utf-8", errors="replace"))
 
     payloads = build_dreamhome_update_payloads(
-        lat=args.lat,
-        lon=args.lon,
-        address=args.address,
+        lat=lat,
+        lon=lon,
+        address=address,
         parcel_id=args.parcel_id,
-        conversation_id=args.conversation_id,
+        conversation_id=conv,
         confidence=args.confidence,
-        building_id=args.building_id,
+        building_id=building_id,
         summary=args.summary,
         existing_pin=existing_pin,
         preserve_threshold_m=args.preserve_threshold_m,
@@ -1355,7 +2928,7 @@ def cmd_update_dreamhome(args: argparse.Namespace) -> int:
     if not args.no_comment:
         print(f"Comment POST:   {clean_url}/comment")
         print(f"  author:       {payloads['comment_fields']['author']}")
-        print(f"  body:\n    " + payloads["comment_fields"]["body"].replace("\n", "\n    "))
+        print("  body:\n    " + payloads["comment_fields"]["body"].replace("\n", "\n    "))
 
     if args.dry_run:
         print("Dry-run: no changes sent.")
@@ -1374,12 +2947,85 @@ def cmd_update_dreamhome(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Stable Python API + aliases for names agents commonly guess
+# ---------------------------------------------------------------------------
+
+STABLE_API = [
+    "wgs84_to_2178", "epsg2178_to_wgs84", "wgs84_to_2180", "epsg2180_to_wgs84",
+    "warsaw_wfs_query", "gugik_egib_wfs_tile", "geometry_to_multipolygon", "multipolygon_area",
+    "inner_point", "polygon_centroid", "point_in_multipolygon", "polygons_touch",
+    "fetch_orthophoto", "fetch_ortho_bbox", "build_ortho_sheet", "search_candidates", "enrich_parcel",
+    "resolve_parcel", "rcn_transactions", "rcn_area_matches", "uug_reverse_address", "is_warsaw_point",
+    "extract_listing_fingerprint", "wkt_to_multipolygon",
+]
+
+WARSAW_WFS = WAW_WFS = WARSAW_WFS_URL
+wgs84_to_epsg2178 = wgs84_to_puwg2000 = wgs84_to_2178
+wgs84_to_epsg2180 = wgs84_to_puwg92 = wgs84_to_puwg1992 = wgs84_to_2180
+epsg2178_to_wgs = epsg2178_to_wgs84
+epsg2180_to_wgs = epsg2180_to_wgs84
+poly_area = ring_area
+extract_rings = geometry_to_multipolygon
+
+
+def wfs_get_features(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+    """Alias: wfs_get_features([url,] type_name, cql_filter=..., max_features=...) -> feature list (Warsaw WFS)."""
+    args_l = list(args)
+    if args_l and str(args_l[0]).startswith("http"):
+        args_l.pop(0)
+    type_name = kwargs.pop("type_name", None) or kwargs.pop("typename", None) or (args_l.pop(0) if args_l else None)
+    cql = kwargs.pop("cql_filter", None) or kwargs.pop("cql", None) or (args_l.pop(0) if args_l else "INCLUDE")
+    return warsaw_wfs_query(type_name, cql, **kwargs).get("features", [])
+
+
+wfs_get = warsaw_wfs = wfs_warsaw = bgik_wfs = wfs_get_features
+
+
+def cmd_api(args: argparse.Namespace) -> int:
+    import inspect
+
+    mod = sys.modules[__name__]
+    print("Stable find_plot Python API (import with sys.path.insert(0, '<skill-dir>/scripts'); import find_plot as fp)")
+    print("Prefer CLI subcommands (auto, parcel-info, around, street, buildings, rcn, ortho) over inline code.\n")
+    for name in STABLE_API:
+        fn = getattr(mod, name)
+        doc = (inspect.getdoc(fn) or "").split("\n")[0]
+        print(f"fp.{name}{inspect.signature(fn)}\n    {doc}")
+    print("\nCRS: Warsaw WFS = EPSG:2178 (E~7.5e6); GUGiK/ULDK/RCN = EPSG:2180. Python is 3.11 in BACKEND:"
+          " no backslashes inside f-string expressions.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="find_plot.py",
         description="Locate Polish cadastral plots and aerial orthophotos for property listings.",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_auto = sub.add_parser("auto", help="One-shot: inspect + search (auto-widening) + score + RCN + ortho sheet.")
+    p_auto.add_argument("url", help="Listing URL")
+    p_auto.add_argument("--out", required=True)
+    p_auto.add_argument("--area", type=float, help="Override plot area m2")
+    p_auto.add_argument("--usable", type=float, help="Override usable area m2")
+    p_auto.add_argument("--tol", type=float, help="Area tolerance m2 (default max(8, 8%% of area))")
+    p_auto.add_argument("--lat", type=float)
+    p_auto.add_argument("--lon", type=float)
+    p_auto.add_argument("--district", help="Warsaw district override")
+    p_auto.add_argument("--radius-m", type=float, default=3000.0, help="Area-search radius around the pin")
+    p_auto.add_argument("--local-m", type=float, default=200.0,
+                        help="Always consider every built parcel within this box around the pin")
+    p_auto.add_argument("--local-cap", type=int, default=50)
+    p_auto.add_argument("--max-candidates", type=int, default=80)
+    p_auto.add_argument("--max-photos", type=int, default=30)
+    p_auto.add_argument("--top", type=int, default=6, help="Candidates on the ortho sheet")
+    p_auto.add_argument("--print-top", type=int, default=12)
+    p_auto.add_argument("--rcn-radius-m", type=float, default=800.0)
+    p_auto.add_argument("--no-rcn", action="store_true")
+    p_auto.add_argument("--no-ortho", action="store_true")
+    p_auto.add_argument("--blind", action="store_true", help="Ignore saved exact pin + prior Antigravity result")
+    p_auto.set_defaults(func=cmd_auto)
 
     p_ins = sub.add_parser("inspect-url", help="Fetch a listing URL and extract clues/photos.")
     p_ins.add_argument("url", help="Property listing URL")
@@ -1402,13 +3048,76 @@ def build_parser() -> argparse.ArgumentParser:
     p_s.add_argument("--include-empty", action="store_true", help="Include parcels with no buildings")
     p_s.add_argument("--nationwide", action="store_true", help="Use nationwide GUGiK EGiB WFS")
     p_s.add_argument("--max-candidates", type=int, default=80)
+    p_s.add_argument("--listing-json", help="listing.json for fingerprint scoring (default: <out>/listing.json)")
     p_s.add_argument("--out", required=True, help="Scratch output directory")
     p_s.set_defaults(func=cmd_search)
 
-    p_o = sub.add_parser("ortho", help="Render GUGiK High-Res orthophoto overlays for parcels.")
+    p_pi = sub.add_parser("parcel-info", help="Dossier for one or more ID_DZIALKI (address, point, buildings, RCN).")
+    p_pi.add_argument("--parcel-id", action="append", required=True)
+    p_pi.add_argument("--rcn", action="store_true", help="Include RCN sales for this parcel/building/address")
+    p_pi.add_argument("--listing-url", help="Print a ready update-dreamhome command")
+    p_pi.add_argument("--json", action="store_true")
+    p_pi.set_defaults(func=cmd_parcel_info)
+
+    p_ar = sub.add_parser("around", help="Parcels/buildings/addresses around a point (table, JSON, ortho).")
+    p_ar.add_argument("--lat", type=float, required=True)
+    p_ar.add_argument("--lon", type=float, required=True)
+    p_ar.add_argument("--radius-m", type=float, default=120.0)
+    p_ar.add_argument("--min-area", type=float)
+    p_ar.add_argument("--max-area", type=float)
+    p_ar.add_argument("--floors", type=int)
+    p_ar.add_argument("--street", help="Keep parcels whose address contains this street")
+    p_ar.add_argument("--limit", type=int, default=40)
+    p_ar.add_argument("--nationwide", action="store_true")
+    p_ar.add_argument("--ortho", action="store_true", help="Render one labelled overlay (needs --out)")
+    p_ar.add_argument("--out")
+    p_ar.set_defaults(func=cmd_around)
+
+    p_st = sub.add_parser("street", help="Warsaw: every address point on a street with parcel + building data.")
+    p_st.add_argument("--name", required=True, help="Street name fragment, e.g. Syta")
+    p_st.add_argument("--numbers", help="Comma list of house numbers, e.g. 179A,179B")
+    p_st.add_argument("--area", type=float, help="Keep parcels within --tol of this area")
+    p_st.add_argument("--tol", type=float, default=10.0)
+    p_st.add_argument("--pin-lat", type=float)
+    p_st.add_argument("--pin-lon", type=float)
+    p_st.add_argument("--limit", type=int, default=250)
+    p_st.add_argument("--as-matches", action="store_true", help="Also write matches.json + grid (for ortho --from-matches)")
+    p_st.add_argument("--out")
+    p_st.set_defaults(func=cmd_street)
+
+    p_b = sub.add_parser("buildings", help="Building-first sweep by footprint/floors/type with an ortho sheet.")
+    p_b.add_argument("--lat", type=float)
+    p_b.add_argument("--lon", type=float)
+    p_b.add_argument("--district")
+    p_b.add_argument("--radius-m", type=float, default=1200.0)
+    p_b.add_argument("--footprint", required=True, help="MIN:MAX footprint m2, e.g. 90:140")
+    p_b.add_argument("--floors", type=int)
+    p_b.add_argument("--rodzaj", default="m", help="EGiB RODZAJ (m=residential); '' for any")
+    p_b.add_argument("--type", choices=["semi-detached", "terraced", "detached"], help="Filter by attached count")
+    p_b.add_argument("--limit", type=int, default=60)
+    p_b.add_argument("--sheet-top", type=int, default=24)
+    p_b.add_argument("--half-span-m", type=float, default=28.0)
+    p_b.add_argument("--no-sheet", action="store_true")
+    p_b.add_argument("--nationwide", action="store_true")
+    p_b.add_argument("--out")
+    p_b.set_defaults(func=cmd_buildings)
+
+    p_r = sub.add_parser("rcn", help="GUGiK RCN transactions near a point (optionally area-matched).")
+    p_r.add_argument("--lat", type=float, required=True)
+    p_r.add_argument("--lon", type=float, required=True)
+    p_r.add_argument("--radius-m", type=float, default=300.0)
+    p_r.add_argument("--plot-area", type=float)
+    p_r.add_argument("--usable", type=float)
+    p_r.add_argument("--limit", type=int, default=20)
+    p_r.add_argument("--out")
+    p_r.set_defaults(func=cmd_rcn)
+
+    p_o = sub.add_parser("ortho", help="Render GUGiK orthophoto overlays (parcels, matches, or a free area).")
     p_o.add_argument("--parcel-id", action="append", help="Official ID_DZIALKI (repeatable)")
     p_o.add_argument("--from-matches", help="Load top parcel IDs from a search matches.json")
     p_o.add_argument("--top", type=int, default=6, help="Number of top matches when using --from-matches")
+    p_o.add_argument("--lat", type=float, help="Area mode: centre latitude (no parcel needed)")
+    p_o.add_argument("--lon", type=float, help="Area mode: centre longitude")
     p_o.add_argument("--half-span-m", type=float, default=25.0, help="Half-width of ortho box in meters")
     p_o.add_argument("--size", type=int, default=600, help="Image size in pixels (default 600)")
     p_o.add_argument("--check-rcn", action="store_true", help="Also check GUGiK RCN nearby sales")
@@ -1420,15 +3129,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="POST high-confidence exact pin + conversation backlink comment to DreamHome.",
     )
     p_u.add_argument("--listing-url", required=True, help="DreamHome listing URL (/listing/<portal>/<id>)")
-    p_u.add_argument("--lat", type=float, required=True, help="Confirmed WGS84 latitude")
-    p_u.add_argument("--lon", type=float, required=True, help="Confirmed WGS84 longitude")
-    p_u.add_argument("--address", required=True, help="Confirmed street address label")
     p_u.add_argument("--parcel-id", required=True, help="Confirmed EGiB ID_DZIALKI")
-    p_u.add_argument("--building-id", help="Optional EGiB ID_BUDYNKU")
+    p_u.add_argument("--lat", type=float, help="WGS84 latitude (default: main building centroid)")
+    p_u.add_argument("--lon", type=float, help="WGS84 longitude (default: main building centroid)")
+    p_u.add_argument("--address", help="Street address label (default: EMUiA/UUG address of the parcel)")
+    p_u.add_argument("--building-id", help="EGiB ID_BUDYNKU (default: main residential building)")
     p_u.add_argument(
         "--conversation-id",
-        required=True,
-        help="Conversation ID or conversation://<id> backlink for human auditability",
+        help="Conversation ID (default: detected from env or the /brain/<id>/ working directory)",
     )
     p_u.add_argument(
         "--confidence",
@@ -1446,6 +3154,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_u.add_argument("--no-comment", action="store_true", help="Skip posting to /comment")
     p_u.add_argument("--dry-run", action="store_true", help="Inspect existing pin and print payloads only")
     p_u.set_defaults(func=cmd_update_dreamhome)
+
+    p_api = sub.add_parser("api", help="Print the stable Python helper API.")
+    p_api.set_defaults(func=cmd_api)
     return p
 
 

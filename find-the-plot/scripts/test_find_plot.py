@@ -266,5 +266,120 @@ class TestDreamHomeShortcutAndReliability(unittest.TestCase):
         self.assertFalse(fp._is_likely_blank_ortho_jpeg(b"\xff" * 95_000, 600))
 
 
+def _sq(x0: float, y0: float, w: float, h: float) -> list[list[list[float]]]:
+    return [[[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h], [x0, y0]]]
+
+
+class TestFastPathHelpers(unittest.TestCase):
+    def test_polygon_centroid_is_precise_with_large_projected_coords(self) -> None:
+        ring = _sq(7_509_000.0, 5_779_000.0, 20.0, 10.0)[0]
+        cx, cy = fp.polygon_centroid(ring)
+        self.assertAlmostEqual(cx, 7_509_010.0, places=3)
+        self.assertAlmostEqual(cy, 5_779_005.0, places=3)
+
+    def test_inner_point_of_l_shape_is_inside(self) -> None:
+        ring = [[0, 0], [10, 0], [10, 2], [2, 2], [2, 10], [0, 10], [0, 0]]
+        mp = [[[[float(a), float(b)] for a, b in ring]]]
+        x, y = fp.inner_point(mp)
+        self.assertTrue(fp.point_in_multipolygon(x, y, mp))
+
+    def test_polygons_touch_detects_shared_wall_only(self) -> None:
+        a = [_sq(0, 0, 10, 8)]
+        b = [_sq(10.2, 0, 10, 8)]
+        c = [_sq(15, 20, 5, 5)]
+        self.assertTrue(fp.polygons_touch(a, b))
+        self.assertFalse(fp.polygons_touch(a, c))
+
+    def test_overlap_and_twin_building_spanning_two_parcels(self) -> None:
+        parcel = [_sq(0, 0, 10, 30)]
+        twin = {"type": "Feature", "properties": {"ID_BUDYNKU": "B1", "RODZAJ": "m", "KONDYGNACJE_NADZIEMNE": 2},
+                "geometry": {"type": "Polygon", "coordinates": _sq(2, 5, 16, 10)}}
+        blds = fp.summarize_buildings(parcel, [twin])
+        self.assertEqual(len(blds), 1)
+        self.assertLess(blds[0]["share"], 0.8)
+        self.assertGreaterEqual(fp.effective_attached(blds[0]), 1)
+        cx, cy = blds[0]["centroid_xy"]
+        self.assertTrue(fp.point_in_multipolygon(cx, cy, parcel))
+
+    def test_fingerprint_semi_detached_three_storeys(self) -> None:
+        txt = ("Dom w zabudowie bliźniaczej przy ul. Sytej, osiedle \"Rezydencja Wilanówka\" zrealizowane w 2008 roku. "
+               "Parter: salon. I piętro: sypialnie. II piętro: sypialnia. Basen, fotowoltaika. Zawady.")
+        f = fp.extract_listing_fingerprint(txt)
+        self.assertEqual(f["property_type"], "semi-detached")
+        self.assertEqual(f["storeys_est"], 3)
+        self.assertEqual(f["year_built"], 2008)
+        self.assertIn("pool", f["features"])
+        self.assertIn("solar", f["features"])
+        self.assertEqual(f["warsaw_district"], "wilanow")
+        self.assertIn("Sytej", f["street_mentions"])
+        self.assertIn("Rezydencja Wilanówka", f["estate_names"])
+
+    def test_street_key_handles_declension(self) -> None:
+        self.assertEqual(fp._street_key("ul. Sytej"), fp._street_key("ulica Syta"))
+        self.assertEqual(fp._street_key("Bruzdowej"), fp._street_key("ul. Bruzdowa"))
+
+    def test_scoring_prefers_matching_semi_detached_on_named_street(self) -> None:
+        fpr = {"property_type": "semi-detached", "storeys_est": 3, "street_mentions": ["Sytej"]}
+        good = {"id_dzialki": "A", "area_m2": 273.2, "dist_m": 900.0, "addrs": ["ul. Syta 179M"],
+                "buildings": [{"rodzaj": "m", "floors": 3, "area": 70.0, "attached": 1, "share": 1.0}]}
+        bad = {"id_dzialki": "B", "area_m2": 272.0, "dist_m": 100.0, "addrs": ["ul. Inna 1"],
+               "buildings": [{"rodzaj": "m", "floors": 1, "area": 200.0, "attached": 0, "share": 1.0}]}
+        ranked = fp.rank_matches([bad, good], target_area=273.0, tol=3.0, usable_m2=196.0, fingerprint=fpr)
+        self.assertEqual(ranked[0]["id_dzialki"], "A")
+        self.assertTrue(any("street match" in w for w in ranked[0]["why"]))
+
+    def test_wkt_parsing_polygon_and_multipolygon(self) -> None:
+        mp = fp.wkt_to_multipolygon("SRID=2180;POLYGON((0 0,10 0,10 10,0 10,0 0),(2 2,4 2,4 4,2 4,2 2))")
+        self.assertAlmostEqual(fp.multipolygon_area(mp), 96.0)
+        mp2 = fp.wkt_to_multipolygon("MULTIPOLYGON(((0 0,1 0,1 1,0 1,0 0)),((5 5,7 5,7 7,5 7,5 5)))")
+        self.assertEqual(len(mp2), 2)
+        self.assertAlmostEqual(fp.multipolygon_area(mp2), 5.0)
+
+    def test_rcn_address_and_area_matching(self) -> None:
+        self.assertEqual(fp._rcn_address("MSC:Warszawa;UL:ulica Syta;NR_PORZ:181"), "ul. Syta 181, Warszawa")
+        recs = [
+            {"layer": "dzialki", "trans": "1", "parcel_area": "273", "usable_m2": None, "parcel_id": "P1", "dist_m": 50},
+            {"layer": "dzialki", "trans": "1", "parcel_area": "273", "usable_m2": None, "parcel_id": "P1", "dist_m": 50},
+            {"layer": "lokale", "trans": "2", "parcel_area": None, "usable_m2": "196.4", "parcel_id": None, "dist_m": 80},
+            {"layer": "lokale", "trans": "3", "parcel_area": None, "usable_m2": "150", "parcel_id": None, "dist_m": 10},
+        ]
+        hits = fp.rcn_area_matches(recs, 273.0, 196.0)
+        self.assertEqual([h["trans"] for h in hits], ["1", "2"])
+
+    def test_prior_antigravity_comment_extraction(self) -> None:
+        page = ("<div class='comment-body'>Antigravity exact location verified (very-high confidence): "
+                "ul. Syta 179M, 02-987 Warszawa\nParcel: 146516_8.0611.43 | Building: 146516_8.0611.55_BUD\n"
+                "Trace: conversation://b267a35e-783d-4a79-9f6f-4ca08764ce6c</div>")
+        prior = fp.extract_prior_antigravity_result(page)
+        self.assertIsNotNone(prior)
+        self.assertEqual(prior["parcel_id"], "146516_8.0611.43")
+        self.assertEqual(prior["building_id"], "146516_8.0611.55_BUD")
+        self.assertEqual(prior["conversation"], "b267a35e-783d-4a79-9f6f-4ca08764ce6c")
+
+    def test_listing_photos_tag_floor_plans(self) -> None:
+        page = ('<title>T</title><img src="/thumb/a.webp?w=960" alt="Floor plan 1" />'
+                '<img src="/thumb/b.jpg?w=640" alt="Photo 1" />')
+        info = fp.parse_listing_html(page, page_url="http://h:9000/listing/x/1")
+        self.assertEqual(info["photo_kinds"], ["floorplan", "photo"])
+
+    def test_api_aliases_exist(self) -> None:
+        self.assertIs(fp.wgs84_to_epsg2178, fp.wgs84_to_2178)
+        self.assertIs(fp.wgs84_to_epsg2180, fp.wgs84_to_2180)
+        self.assertEqual(fp.WARSAW_WFS, fp.WARSAW_WFS_URL)
+        for name in fp.STABLE_API:
+            self.assertTrue(callable(getattr(fp, name)), name)
+
+    def test_conversation_id_detection(self) -> None:
+        import os
+        from unittest import mock
+        self.assertEqual(fp.detect_conversation_id("abc"), "abc")
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "env-id"}):
+            self.assertEqual(fp.detect_conversation_id(None), "env-id")
+        uid = "11788d07-9d0f-403b-909c-0675c66ef84b"
+        with mock.patch.dict(os.environ, {"PWD": f"/srv/agent/.gemini/antigravity-cli/brain/{uid}/scratch"}, clear=True):
+            with mock.patch.object(os, "getcwd", return_value="/"):
+                self.assertEqual(fp.detect_conversation_id(None), uid)
+
+
 if __name__ == "__main__":
     unittest.main()
