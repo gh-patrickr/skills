@@ -447,6 +447,32 @@ def extract_dreamhome_exact_pin(html_text: str) -> dict[str, Any]:
     return {"lat": old_lat, "lon": old_lon, "link": old_link}
 
 
+def format_token_usage_line(token_usage: dict[str, Any] | None) -> str | None:
+    """Format cached/uncached input and output token counts for a DreamHome comment."""
+    if not token_usage:
+        return None
+    cached = token_usage.get("cached_input_tokens")
+    uncached = token_usage.get("uncached_input_tokens")
+    output = token_usage.get("output_tokens")
+    if cached is None and uncached is None and output is None:
+        return None
+    parts = [
+        f"cached input {int(cached):,}" if cached is not None else "cached input n/a",
+        f"uncached input {int(uncached):,}" if uncached is not None else "uncached input n/a",
+        f"output {int(output):,}" if output is not None else "output n/a",
+    ]
+    meta: list[str] = []
+    turns = token_usage.get("turns")
+    if isinstance(turns, int) and not isinstance(turns, bool) and turns > 0:
+        unit = "turn" if turns == 1 else "turns"
+        meta.append(f"{turns} {unit}")
+    model = str(token_usage.get("model") or "").strip()
+    if model:
+        meta.append(model)
+    suffix = f" ({', '.join(meta)})" if meta else ""
+    return f"Tokens: {' | '.join(parts)}{suffix}"
+
+
 def build_dreamhome_update_payloads(
     *,
     lat: float,
@@ -459,6 +485,7 @@ def build_dreamhome_update_payloads(
     summary: str | None = None,
     existing_pin: dict[str, Any] | None = None,
     preserve_threshold_m: float = 50.0,
+    token_usage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build DreamHome /location and /comment POST payloads with safety rules."""
     conf_norm = confidence.strip().lower().replace("_", "-").replace(" ", "-")
@@ -505,6 +532,9 @@ def build_dreamhome_update_payloads(
         f"Google Maps: {gmaps_url}",
         f"Trace: {conv_link}",
     ]
+    tok_line = format_token_usage_line(token_usage)
+    if tok_line:
+        comment_lines.append(tok_line)
     if summary:
         comment_lines.append(f"Evidence: {summary.strip()}")
 
@@ -530,6 +560,7 @@ def build_dreamhome_update_payloads(
         "comment_fields": comment_fields,
         "preserved_old_pin": preserved_old_pin,
         "old_dist_m": round(old_dist_m, 1) if old_dist_m is not None else None,
+        "token_usage": token_usage,
     }
 
 
@@ -3653,6 +3684,149 @@ def detect_conversation_id(explicit: str | None = None) -> str | None:
     return None
 
 
+def _clean_conversation_id(conversation_id: str) -> str:
+    cid = conversation_id.strip()
+    if cid.startswith("conversation://"):
+        cid = cid[len("conversation://") :]
+    return cid.strip("/")
+
+
+def find_conversation_transcript(
+    conversation_id: str,
+    transcript_path: str | Path | None = None,
+) -> Path | None:
+    """Locate Antigravity's transcript.jsonl for a conversation (Desktop, IDE, or CLI BACKEND)."""
+    if transcript_path:
+        p = Path(transcript_path).expanduser()
+        return p if p.is_file() else None
+
+    cid = _clean_conversation_id(conversation_id)
+    if not cid:
+        return None
+
+    brain_dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def _add_brain(path: Path) -> None:
+        key = str(path)
+        if key not in seen:
+            seen.add(key)
+            brain_dirs.append(path)
+
+    app_data = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    if app_data:
+        _add_brain(Path(app_data).expanduser() / "brain" / cid)
+
+    brain_pat = re.compile(r"^(.*?/brain/" + re.escape(cid) + r")(?:/|$)")
+    for cand in (os.getcwd(), os.environ.get("PWD", "")):
+        if not cand:
+            continue
+        m = brain_pat.match(cand)
+        if m:
+            _add_brain(Path(m.group(1)))
+
+    gemini_roots: list[Path] = []
+    env_gemini = os.environ.get("ANTIGRAVITY_GEMINI_DIR", "").strip()
+    if env_gemini:
+        gemini_roots.append(Path(env_gemini).expanduser())
+    home_gemini = Path.home() / ".gemini"
+    if home_gemini not in gemini_roots:
+        gemini_roots.append(home_gemini)
+
+    for root in gemini_roots:
+        for sub in ("antigravity", "antigravity-cli", "antigravity-ide"):
+            _add_brain(root / sub / "brain" / cid)
+        if root.is_dir():
+            try:
+                for entry in sorted(root.iterdir()):
+                    if entry.is_dir():
+                        _add_brain(entry / "brain" / cid)
+            except OSError:
+                pass
+
+    for bdir in brain_dirs:
+        logs_dir = bdir / ".system_generated" / "logs"
+        for fname in ("transcript.jsonl", "transcript_full.jsonl"):
+            cand_file = logs_dir / fname
+            if cand_file.is_file():
+                return cand_file
+    return None
+
+
+def _is_int_token(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def read_conversation_token_usage(
+    conversation_id: str,
+    transcript_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Sum cached input, uncached input, and output tokens from an Antigravity transcript.
+
+    In Antigravity's transcript.jsonl, each LLM step (PLANNER_RESPONSE / CHECKPOINT)
+    records ``cache_read_tokens`` (cached input), ``input_tokens`` (uncached input),
+    and ``output_tokens`` (output).
+    """
+    path = find_conversation_transcript(conversation_id, transcript_path=transcript_path)
+    if path is None:
+        return None
+
+    indexed: dict[int, dict[str, Any]] = {}
+    unindexed: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if not any(
+                    _is_int_token(rec.get(k))
+                    for k in ("cache_read_tokens", "input_tokens", "output_tokens")
+                ):
+                    continue
+                step_idx = rec.get("step_index")
+                if _is_int_token(step_idx):
+                    indexed[int(step_idx)] = rec
+                else:
+                    unindexed.append(rec)
+    except OSError:
+        return None
+
+    records = [indexed[k] for k in sorted(indexed)] + unindexed
+    if not records:
+        return None
+
+    cached = 0
+    uncached = 0
+    output = 0
+    last_model: str | None = None
+    for rec in records:
+        if _is_int_token(rec.get("cache_read_tokens")):
+            cached += max(0, int(rec["cache_read_tokens"]))
+        if _is_int_token(rec.get("input_tokens")):
+            uncached += max(0, int(rec["input_tokens"]))
+        if _is_int_token(rec.get("output_tokens")):
+            output += max(0, int(rec["output_tokens"]))
+        m = rec.get("model")
+        if isinstance(m, str) and m.strip():
+            last_model = m.strip()
+
+    return {
+        "cached_input_tokens": cached,
+        "uncached_input_tokens": uncached,
+        "output_tokens": output,
+        "turns": len(records),
+        "model": last_model,
+        "transcript_path": str(path),
+    }
+
+
 def cmd_update_dreamhome(args: argparse.Namespace) -> int:
     parsed = urllib.parse.urlparse(args.listing_url)
     base_url = f"{parsed.scheme}://{parsed.netloc}"
@@ -3666,6 +3840,20 @@ def cmd_update_dreamhome(args: argparse.Namespace) -> int:
     conv = detect_conversation_id(args.conversation_id)
     if not conv:
         raise SystemExit("Pass --conversation-id (could not detect it from env or the working directory)")
+
+    token_usage = read_conversation_token_usage(conv, transcript_path=args.transcript)
+    if any(
+        v is not None
+        for v in (args.cached_input_tokens, args.uncached_input_tokens, args.output_tokens)
+    ):
+        merged = dict(token_usage or {})
+        if args.cached_input_tokens is not None:
+            merged["cached_input_tokens"] = args.cached_input_tokens
+        if args.uncached_input_tokens is not None:
+            merged["uncached_input_tokens"] = args.uncached_input_tokens
+        if args.output_tokens is not None:
+            merged["output_tokens"] = args.output_tokens
+        token_usage = merged
 
     lat, lon, address, building_id = args.lat, args.lon, args.address, args.building_id
     if lat is None or lon is None or not address:
@@ -3692,10 +3880,13 @@ def cmd_update_dreamhome(args: argparse.Namespace) -> int:
         summary=args.summary,
         existing_pin=existing_pin,
         preserve_threshold_m=args.preserve_threshold_m,
+        token_usage=token_usage,
     )
 
     print(f"Listing:        {clean_url}")
     print(f"Existing pin:   {existing_pin}")
+    tok_line = format_token_usage_line(token_usage)
+    print(f"Tokens:         {tok_line[len('Tokens: '):] if tok_line else 'unavailable (transcript not found)'}")
     if payloads["old_dist_m"] is not None:
         print(
             f"Pin delta:      {payloads['old_dist_m']} m "
@@ -3929,6 +4120,25 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=50.0,
         help="Distance threshold (m) above which an existing exact pin link is preserved in comments",
+    )
+    p_u.add_argument(
+        "--transcript",
+        help="Path to Antigravity transcript.jsonl for token counts (auto-detected by default)",
+    )
+    p_u.add_argument(
+        "--cached-input-tokens",
+        type=int,
+        help="Override cached input token count included in the DreamHome comment",
+    )
+    p_u.add_argument(
+        "--uncached-input-tokens",
+        type=int,
+        help="Override uncached input token count included in the DreamHome comment",
+    )
+    p_u.add_argument(
+        "--output-tokens",
+        type=int,
+        help="Override output token count included in the DreamHome comment",
     )
     p_u.add_argument("--no-comment", action="store_true", help="Skip posting to /comment")
     p_u.add_argument("--dry-run", action="store_true", help="Inspect existing pin and print payloads only")

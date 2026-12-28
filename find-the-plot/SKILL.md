@@ -73,7 +73,7 @@ python3 "<skill-dir>/scripts/find_plot.py" update-dreamhome \
 `--lat/--lon/--address/--building-id` are **auto-resolved** from the parcel (same logic as `parcel-info`). Override them only if the dossier is wrong. `--conversation-id` is auto-detected from the `/brain/<id>/` working directory or `ANTIGRAVITY_CONVERSATION_ID`. Pass it explicitly if detection fails. The command:
 - Refuses anything below `high`.
 - Reads the live page. If an existing exact pin is **≥ 50 m** away, it keeps that pin's link in the comment (`from Antigravity, comment: old exact link …`).
-- POSTs `/location` **without** `location=`, so the structured lat/lon/address/note are stored (`use_exact=1`), and POSTs a trace comment with the parcel/building IDs, Geoportal and Google links, and `conversation://<id>`.
+- POSTs `/location` **without** `location=`, so the structured lat/lon/address/note are stored (`use_exact=1`), and POSTs a trace comment with the parcel/building IDs, Geoportal and Google links, `conversation://<id>`, and cumulative conversation token usage (`Tokens: cached input … | uncached input … | output …`, auto-read from the conversation's `transcript.jsonl`, or overridable via `--transcript` / `--cached-input-tokens` / `--uncached-input-tokens` / `--output-tokens`).
 - Supports `--dry-run`. Success means `HTTP 303` with `msg=…`. A `flash_error=` in the redirect is a failure.
 - Always posts to the **same host** given in the listing URL (LAN prod vs local dev may hold different DB snapshots).
 

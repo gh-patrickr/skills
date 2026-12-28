@@ -480,6 +480,134 @@ class TestFastPathHelpers(unittest.TestCase):
         f = fp.extract_listing_fingerprint("Dom posiada 1 kondygnację podziemną oraz parter i piętro.")
         self.assertEqual(f["storeys_est"], 2)
 
+    def test_read_conversation_token_usage_sums_and_deduplicates(self) -> None:
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        cid = "11111111-2222-3333-4444-555555555555"
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp) / "brain" / cid / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            tpath = logs_dir / "transcript.jsonl"
+            lines = [
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "hi"}),
+                json.dumps({
+                    "step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+                    "input_tokens": 15000, "cache_read_tokens": 0, "output_tokens": 400,
+                }),
+                # Duplicate step_index 1 should replace rather than double-count
+                json.dumps({
+                    "step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+                    "input_tokens": 15891, "cache_read_tokens": 0, "output_tokens": 571,
+                }),
+                json.dumps({
+                    "step_index": 4, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+                    "input_tokens": 3125, "cache_read_tokens": 13834, "output_tokens": 53,
+                }),
+                json.dumps({
+                    "step_index": 9, "type": "CHECKPOINT", "model": "gemini-4-neon-high",
+                    "input_tokens": 2000, "cache_read_tokens": 16000, "output_tokens": 300,
+                }),
+                "{truncated-json-line",
+            ]
+            tpath.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": tmp}, clear=True):
+                found = fp.find_conversation_transcript(f"conversation://{cid}")
+                self.assertEqual(found, tpath)
+                usage = fp.read_conversation_token_usage(cid)
+
+            self.assertIsNotNone(usage)
+            assert usage is not None
+            self.assertEqual(usage["cached_input_tokens"], 29834)
+            self.assertEqual(usage["uncached_input_tokens"], 21016)
+            self.assertEqual(usage["output_tokens"], 924)
+            self.assertEqual(usage["turns"], 3)
+            self.assertEqual(usage["model"], "gemini-4-neon-high")
+
+    def test_find_conversation_transcript_from_pwd_and_full_fallback(self) -> None:
+        import os
+        import tempfile
+        from unittest import mock
+
+        cid = "22222222-3333-4444-5555-666666666666"
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / ".gemini" / "antigravity-cli" / "brain" / cid
+            scratch = brain / "scratch" / "work"
+            logs_dir = brain / ".system_generated" / "logs"
+            scratch.mkdir(parents=True)
+            logs_dir.mkdir(parents=True)
+            full_path = logs_dir / "transcript_full.jsonl"
+            full_path.write_text('{"step_index": 1, "input_tokens": 100, "cache_read_tokens": 50, "output_tokens": 20}\n', encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"PWD": str(scratch)}, clear=True):
+                with mock.patch.object(os, "getcwd", return_value="/"):
+                    found = fp.find_conversation_transcript(cid)
+            self.assertEqual(found, full_path)
+
+    def test_build_dreamhome_update_payloads_includes_token_usage_in_comment(self) -> None:
+        usage = {
+            "cached_input_tokens": 439743,
+            "uncached_input_tokens": 67635,
+            "output_tokens": 11008,
+            "turns": 12,
+            "model": "gemini-4-neon-high",
+        }
+        res = fp.build_dreamhome_update_payloads(
+            lat=52.1642,
+            lon=21.1154,
+            address="ul. Syta 179M, 02-987 Warszawa",
+            parcel_id="146516_8.0611.43",
+            building_id="146516_8.0611.55_BUD",
+            conversation_id="f518bb7d-a4e7-417a-8626-d50def568dfa",
+            confidence="high",
+            summary="Roof and pool match",
+            token_usage=usage,
+        )
+        body = res["comment_fields"]["body"]
+        self.assertIn(
+            "Tokens: cached input 439,743 | uncached input 67,635 | output 11,008 (12 turns, gemini-4-neon-high)",
+            body,
+        )
+        # Token line belongs in the comment, not cluttering the location pin note
+        self.assertNotIn("Tokens:", res["location_fields"]["note"])
+        # Existing prior-result parser must still extract all fields cleanly
+        prior = fp.extract_prior_antigravity_result(f"<div class='comment-body'>{body}</div>")
+        self.assertIsNotNone(prior)
+        assert prior is not None
+        self.assertEqual(prior["parcel_id"], "146516_8.0611.43")
+        self.assertEqual(prior["building_id"], "146516_8.0611.55_BUD")
+        self.assertEqual(prior["conversation"], "f518bb7d-a4e7-417a-8626-d50def568dfa")
+
+        # Omitting turns/model keeps a clean token line without empty parentheses
+        res_plain = fp.build_dreamhome_update_payloads(
+            lat=52.1642,
+            lon=21.1154,
+            address="ul. Syta 179M, 02-987 Warszawa",
+            parcel_id="146516_8.0611.43",
+            conversation_id="f518bb7d-a4e7-417a-8626-d50def568dfa",
+            confidence="high",
+            token_usage={"cached_input_tokens": 1000, "uncached_input_tokens": 200, "output_tokens": 50},
+        )
+        self.assertIn(
+            "Tokens: cached input 1,000 | uncached input 200 | output 50",
+            res_plain["comment_fields"]["body"],
+        )
+        self.assertNotIn("()", res_plain["comment_fields"]["body"])
+
+        # Absent token usage omits the Tokens line completely
+        res_none = fp.build_dreamhome_update_payloads(
+            lat=52.1642,
+            lon=21.1154,
+            address="ul. Syta 179M, 02-987 Warszawa",
+            parcel_id="146516_8.0611.43",
+            conversation_id="f518bb7d-a4e7-417a-8626-d50def568dfa",
+            confidence="high",
+        )
+        self.assertNotIn("Tokens:", res_none["comment_fields"]["body"])
+
 
 if __name__ == "__main__":
     unittest.main()
